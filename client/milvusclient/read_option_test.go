@@ -19,6 +19,7 @@ package milvusclient
 import (
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -322,6 +323,29 @@ func (s *SearchOptionSuite) TestQueryGroupByFields() {
 	req, err = opt.WithGroupByFields().Request()
 	s.Require().NoError(err)
 	s.NotContains(entity.KvPairsMap(req.GetQueryParams()), "group_by_fields")
+}
+
+func TestQueryOptionConcurrentRequest(t *testing.T) {
+	plain := NewQueryOption("logs").WithLimit(20)
+	grouped := NewQueryOption("logs").WithLimit(20).
+		WithGroupByFields("service").WithTimezone("UTC").WithIgnoreGrowing(false)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			req, err := plain.Request()
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]string{spLimit: "20"}, entity.KvPairsMap(req.GetQueryParams()))
+
+			req, err = grouped.Request()
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]string{
+				spLimit: "20", spGroupByFields: "service", spTimezone: "UTC", spIgnoreGrowing: "false",
+			}, entity.KvPairsMap(req.GetQueryParams()))
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, map[string]string{spLimit: "20"}, grouped.queryParams)
 }
 
 func (s *SearchOptionSuite) TestNewDQLParams() {
