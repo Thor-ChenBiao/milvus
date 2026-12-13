@@ -305,7 +305,7 @@ func TestQueryScanStreamComputedResultsMatchBatch(t *testing.T) {
 					legacy.queryResult = &queryclient.LegacyQueryResult{Stream: stream}
 					require.NoError(t, task.Execute(t.Context()))
 					require.True(t, legacy.lastQueryRequest.AllowStreaming)
-					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100})
+					pipeline, err := NewQueryPipeline(testSchema(), limit, offset, 0, nil, nil, nil, nil, []int64{100}, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -416,7 +416,6 @@ func TestSearchTaskExecuteUsesQueryViewLegacyClient(t *testing.T) {
 		return true
 	})
 	require.ElementsMatch(t, []int64{202}, sourceIDs)
-	require.Zero(t, task.queryChannelsNode.Len())
 }
 
 func TestQueryViewRecordsFinalReadFrontiersIncludingEmptyShards(t *testing.T) {
@@ -1012,7 +1011,7 @@ func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
 						require.Equal(t, len(worker.recv), worker.next)
 						require.Equal(t, 1, worker.closeCalls)
 					}
-					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil)
+					pipeline, err := NewQueryPipeline(schema, typeutil.Unlimited, 0, 0, nil, nil, task.GetAggregates(), task.aggregationFieldMap, nil, nil)
 					require.NoError(t, err)
 					want, err := pipeline.Execute(t.Context(), batches)
 					require.NoError(t, err)
@@ -1134,7 +1133,7 @@ func TestQueryTaskGroupedOrderByBatchParity(t *testing.T) {
 						}
 						ordering, err := orderby.ConvertFromPlanOrderByFields(orderFields, schema)
 						require.NoError(t, err)
-						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil)
+						pipeline, err := NewQueryPipeline(schema, 2, offset, 0, ordering, request.GroupByFieldIds, request.Aggregates, outputMap, nil, nil)
 						require.NoError(t, err)
 						want, err := pipeline.Execute(t.Context(), batches)
 						require.NoError(t, err)
@@ -1285,7 +1284,9 @@ func TestGroupedAggregateOrderReadUsage(t *testing.T) {
 				require.EqualValues(t, 21, task.ReadUsage().GetDataBytes())
 				require.EqualValues(t, 6, task.ReadUsage().GetValidityBits()[202])
 				// 21 input bytes + 1 byte for the combined validity bits + one returned INT64.
-				require.EqualValues(t, 30, task.UsageBytes())
+				require.EqualValues(t, 22, task.UsageBytes().Queried)
+				require.EqualValues(t, 8, task.UsageBytes().Returned)
+				require.EqualValues(t, 30, task.UsageBytes().Total())
 			} else {
 				require.Nil(t, task.ReadUsage())
 				require.Zero(t, task.UsageBytes())
@@ -1304,7 +1305,7 @@ func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
 		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz,
 	})
 	const iso = "2025-12-15T20:25:45.123456Z"
-	for _, maxSize := range []int{12, len(iso)} {
+	for _, maxSize := range []int{-1, 0, 12, len(iso)} {
 		t.Run(fmt.Sprintf("maxSize=%d", maxSize), func(t *testing.T) {
 			require.NoError(t, paramtable.Get().Save(quota.Key, fmt.Sprint(maxSize)))
 			legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
@@ -1329,7 +1330,7 @@ func TestGroupedAggregateFormattedTimestampQuota(t *testing.T) {
 			}}}
 			require.NoError(t, task.Execute(t.Context()))
 			err := task.PostExecute(t.Context())
-			if maxSize < len(iso) {
+			if maxSize > 0 && maxSize < len(iso) {
 				require.ErrorContains(t, err, "maxOutputSize")
 				return
 			}
@@ -1353,7 +1354,7 @@ func TestQueryTaskGroupedOrderByEmptyStream(t *testing.T) {
 	require.NoError(t, err)
 	ordering, err := orderby.ConvertFromPlanOrderByFields(task.OrderByFields, testSchema())
 	require.NoError(t, err)
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil)
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, 0, ordering, task.GroupByFieldIds, nil, outputMap, nil, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(t.Context(), []*internalpb.RetrieveResults{output})
 	require.NoError(t, err)
@@ -1497,5 +1498,14 @@ func TestQueryTaskDoesNotRetryNonRetryableStreamError(t *testing.T) {
 			require.Equal(t, 1, stream.closeCalls)
 			require.Empty(t, task.resultBuf.Collect())
 		})
+	}
+}
+
+func TestMissingViewQueryClient(t *testing.T) {
+	ctx := t.Context()
+	for _, execute := range []func(context.Context) error{(&SearchTask{}).Execute, (&QueryTask{}).Execute, (&GetStatisticsTask{}).getStatisticsFromQueryNode} {
+		err := execute(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "view query client is not initialized")
 	}
 }

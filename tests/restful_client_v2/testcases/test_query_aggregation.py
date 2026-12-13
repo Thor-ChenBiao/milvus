@@ -338,6 +338,25 @@ class TestQueryAggregation(TestBase):
         )
         assert rows == [{"category": "category_2"}, {"category": "category_3"}]
 
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_query_percentiles_ordered_by_hidden_count(self):
+        # Both top groups have three rows. The second group has scores 28, 113, 198.
+        median = "percentile_cont(score, 0.5)"
+        maximum = "approx_percentile(score, 1, 1)"
+        rows = self._query(
+            {
+                "collectionName": self.collection_name,
+                "filter": "id < 12",
+                "groupByFields": ["category"],
+                "outputFields": ["category", median, maximum],
+                "orderByFields": ["count(*):desc"],
+                "offset": 1,
+                "limit": 1,
+            },
+            timeout=5,
+        )
+        assert rows == [{"category": "category_1", median: 113, maximum: 198}]
+
     @pytest.mark.tags(CaseLabel.L0)
     def test_query_order_by_nullable_count(self):
         rows = self._query(

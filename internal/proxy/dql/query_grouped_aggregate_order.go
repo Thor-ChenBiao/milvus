@@ -38,6 +38,8 @@ type groupedAggregateOrder struct {
 	visible   int
 	order     []*orderby.OrderByField
 	positions []int
+	// For percentile queries, rank groups before rescanning the selected page.
+	scalarOrderMap *agg.AggregationFieldMap
 	// Shard replies share SourceID when their vchannels have the same leader.
 	// Only floating-point rankings need a stable addition/variance merge order.
 	shardKeys *typeutil.ConcurrentMap[*internalpb.RetrieveResults, string]
@@ -112,7 +114,8 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	}
 	positions := make(map[string]int, len(output)+len(order))
 	for i, field := range output {
-		positions[canonicalGroupResult(field)] = i
+		plan.fields[i] = strings.TrimSpace(field)
+		positions[canonicalGroupResult(plan.fields[i])] = i
 	}
 	for _, key := range order {
 		name := canonicalGroupResult(key.FieldName)
@@ -128,11 +131,36 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 }
 
 func (o *groupedAggregateOrder) pipeline(schema *schemapb.CollectionSchema, groupIDs []int64, aggregates []*planpb.Aggregate,
-	outputMap *agg.AggregationFieldMap, limit, offset int64,
+	outputMap *agg.AggregationFieldMap, limit, offset int64, rescan agg.PercentileRescan,
 ) *QueryPipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-aggregate-order")
+	if o.scalarOrderMap != nil {
+		// The sort-only mapping returns columns in ORDER BY order.
+		positions := make([]int, len(o.order))
+		for i := range positions {
+			positions[i] = i
+		}
+		b.Add(queryutil.OpReduceByGroups, in(), out(), newPercentileReduceOperator(
+			schema, limit, offset, o.order, positions, groupIDs, aggregates, outputMap, o.scalarOrderMap, rescan))
+		return &QueryPipeline{pipeline: b.Build(), schema: schema}
+	}
 	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupIDs, aggregates, outputMap))
 	b.Add(queryutil.OpOrderByLimit, ch(chanReduced), ch(chanSorted), queryutil.NewOrderByLimitOperatorWithPositions(o.order, o.positions, offset+limit))
 	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewSliceOperator(limit, offset))
 	return &QueryPipeline{pipeline: b.Build(), schema: schema}
+}
+
+func checkGroupedOrderOutputSize(fields []*schemapb.FieldData, maxSize int64) error {
+	if maxSize <= 0 {
+		return nil
+	}
+	calculator := queryutil.NewOrderedRowSizeCalculator(fields, nil, nil)
+	var size int64
+	for row := range queryutil.GetRowCount(&internalpb.RetrieveResults{FieldsData: fields}) {
+		size += calculator.RowSize(int64(row))
+		if size > maxSize {
+			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxSize)
+		}
+	}
+	return nil
 }
