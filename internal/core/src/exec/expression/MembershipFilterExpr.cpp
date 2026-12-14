@@ -28,6 +28,31 @@
 namespace milvus {
 namespace exec {
 
+namespace {
+
+// Adjacent rows with the same key need only one membership lookup.
+// Runs are local to this view and need no ordering across batches.
+void
+ProbeInt64Runs(const RoaringMembershipProbe& probe,
+               const int64_t* data,
+               int size,
+               TargetBitmapView result) {
+    for (int i = 0; i < size;) {
+        const int start = i;
+        const auto value = data[i++];
+        while (i < size && data[i] == value) {
+            ++i;
+        }
+        if (i == start + 1) {
+            result[start] = probe(value);
+        } else {
+            result.set(start, i - start, probe(value));
+        }
+    }
+}
+
+}  // namespace
+
 template <typename LogicalExpr, typename ProbePolicy>
 void
 PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::Eval(EvalCtx& context,
@@ -161,6 +186,15 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
             return;
         }
         bool has_bitmap_input = !bitmap_input.empty();
+        if constexpr (filter_type == FilterType::sequential &&
+                      std::is_same_v<ProbePolicy, RoaringMembershipProbe> &&
+                      std::is_same_v<T, int64_t>) {
+            if (!has_bitmap_input && !valid_data) {
+                ProbeInt64Runs(probe_, data, size, res);
+                processed_cursor += size;
+                return;
+            }
+        }
         for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {

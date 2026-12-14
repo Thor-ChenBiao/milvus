@@ -306,6 +306,7 @@ class RoaringFilterExprEvalTest : public ::testing::Test {
         i16_fid_ = schema_->AddDebugField("int16", DataType::INT16, true);
         i32_fid_ = schema_->AddDebugField("int32", DataType::INT32, true);
         i64_fid_ = schema_->AddDebugField("int64", DataType::INT64, true);
+        key_fid_ = schema_->AddDebugField("key", DataType::INT64);
         schema_->set_primary_field_id(pk_fid_);
 
         dataset_ = std::make_unique<segcore::GeneratedData>(
@@ -495,7 +496,7 @@ class RoaringFilterExprEvalTest : public ::testing::Test {
     static constexpr size_t N = 32;
 
     SchemaPtr schema_;
-    FieldId pk_fid_, i8_fid_, i16_fid_, i32_fid_, i64_fid_;
+    FieldId pk_fid_, i8_fid_, i16_fid_, i32_fid_, i64_fid_, key_fid_;
     std::unique_ptr<segcore::GeneratedData> dataset_;
     std::vector<int8_t> i8_values_;
     std::vector<int16_t> i16_values_;
@@ -562,6 +563,38 @@ TEST_F(RoaringFilterExprEvalTest,
                       {missing_membership}, &exec_context, {}, false);
               }),
               ErrorCode::Success);
+}
+
+TEST_F(RoaringFilterExprEvalTest, ConsecutiveInt64Keys) {
+    // Mix singletons, non-byte-aligned runs, and a repeated key at the end.
+    std::vector<int64_t> keys(N, -1);
+    keys[0] = 0;
+    keys[1] = keys[2] = 7;
+    keys[3] = 5;
+    keys[4] = 7;
+    for (size_t i = 11; i < 23; ++i) {
+        keys[i] = 0;
+    }
+    OverrideIntegerColumn(*dataset_, key_fid_, keys);
+    auto logical = std::make_shared<expr::RoaringFilterExpr>(
+        expr::ColumnInfo(key_fid_, DataType::INT64, {}, false),
+        RoaringMembership::Parse(BuildMrb1({-1, 7})));
+    auto growing = BuildGrowing();
+    auto sealed = BuildSealed();
+    for (const auto* segment :
+         {static_cast<const segcore::SegmentInternalInterface*>(growing.get()),
+          static_cast<const segcore::SegmentInternalInterface*>(
+              sealed.get())}) {
+        auto column = EvalPredicate(segment, logical);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), N);
+        BitsetTypeView result(column->GetRawData(), N);
+        BitsetTypeView valid(column->GetValidRawData(), N);
+        for (size_t i = 0; i < N; ++i) {
+            EXPECT_TRUE(valid[i]) << "row " << i;
+            EXPECT_EQ(result[i], keys[i] == -1 || keys[i] == 7) << "row " << i;
+        }
+    }
 }
 
 TEST_F(RoaringFilterExprEvalTest,
