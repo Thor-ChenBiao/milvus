@@ -71,13 +71,17 @@ func TestStructCountRanksMergedGroups(t *testing.T) {
 		}}}
 	}
 	// Key 3 wins globally despite ranking second in both partial results.
-	for offset, want := range []int64{3, 1, 2} {
+	for offset, want := range [][]int64{{3}, {1}, {2}, {}, {}} {
 		pipeline := buildOrderedStructPipeline(schema, 1, int64(offset), q.GroupByFieldIds, q.Aggregates, order)
 		result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{
 			{FieldsData: []*schemapb.FieldData{field(2, 3), field(9, 7)}},
 			{FieldsData: []*schemapb.FieldData{field(1, 3), field(9, 7)}},
 		})
 		require.NoError(t, err)
-		require.Equal(t, []int64{want}, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Len(t, result.GetFieldsData(), 2)
+		require.Equal(t, "count(*)", result.GetFieldsData()[1].GetFieldName())
+		require.NotNil(t, result.GetFieldsData()[1].GetScalars().GetLongData())
+		require.Len(t, result.GetFieldsData()[1].GetScalars().GetLongData().GetData(), len(want))
+		require.Equal(t, want, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	}
 }

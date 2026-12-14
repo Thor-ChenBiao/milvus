@@ -154,7 +154,7 @@ func buildGroupByPipeline(
 ) *queryutil.Pipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-groupby")
 	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, outputMap))
-	b.Add(queryutil.OpSlice, ch(chanReduced), out(), queryutil.NewSliceOperator(limit, offset))
+	b.Add(queryutil.OpSlice, ch(chanReduced), out(), queryutil.NewGroupSliceOperator(limit, offset))
 	return b.Build()
 }
 
@@ -165,7 +165,7 @@ func buildOrderedStructPipeline(schema *schemapb.CollectionSchema, limit, offset
 	b := queryutil.NewPipelineBuilder("proxy-query-struct-group-order")
 	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, order.projection))
 	b.Add(queryutil.OpOrderByLimit, ch(chanReduced), ch(chanSorted), queryutil.NewOrderByLimitOperatorWithPositions(order.fields, order.positions, limit+offset))
-	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewSliceOperator(limit, offset))
+	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewGroupSliceOperator(limit, offset))
 	return &QueryPipeline{pipeline: b.Build(), schema: schema}
 }
 
@@ -187,7 +187,7 @@ func buildGroupByOrderByPipeline(
 	b := queryutil.NewPipelineBuilder("proxy-query-groupby-orderby")
 	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newRawReduceByGroupsOperator(schema, groupByFieldIDs, aggregates))
 	b.Add(queryutil.OpOrderByLimit, ch(chanReduced), ch(chanSorted), queryutil.NewOrderByLimitOperatorWithPositions(orderByFields, positions, offset+limit))
-	b.Add(queryutil.OpSlice, ch(chanSorted), ch(chanSliced), queryutil.NewSliceOperator(limit, offset))
+	b.Add(queryutil.OpSlice, ch(chanSorted), ch(chanSliced), queryutil.NewGroupSliceOperator(limit, offset))
 	b.Add(queryutil.OpRemap, ch(chanSliced), out(), newAggRemapOperator(outputMap))
 	return b.Build(), nil
 }
