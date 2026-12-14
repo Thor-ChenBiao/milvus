@@ -1,9 +1,20 @@
 package agg
 
 import (
+	"strings"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// ProjectionType is the scalar type consumed by both local and distributed
+// aggregation. Struct children are physically array columns named a[b].
+func ProjectionType(field *schemapb.FieldSchema) schemapb.DataType {
+	if field.GetDataType() == schemapb.DataType_Array && strings.Contains(field.GetName(), "[") {
+		return field.GetElementType()
+	}
+	return field.GetDataType()
+}
 
 func isSupportedAggFieldType(aggregateName string, dt schemapb.DataType) bool {
 	switch aggregateName {

@@ -382,6 +382,18 @@ CollectAccessFieldIDs(const proto::plan::PlanNode& plan_node_proto) {
     return field_ids;
 }
 
+// A StructArray contributes one scalar per selected element to aggregation.
+// Keep the physical column type for ordinary projections and ORDER BY.
+static DataType
+AggregationInputType(const SchemaPtr& schema, FieldId id) {
+    const auto& field = (*schema)[id];
+    if (field.get_data_type() == DataType::ARRAY &&
+        GetStructNameForArrayField(field).has_value()) {
+        return field.get_element_type();
+    }
+    return field.get_data_type();
+}
+
 // Helper function to process group_by fields
 void
 ProcessGroupByFields(const proto::plan::QueryPlanNode& query,
@@ -415,7 +427,7 @@ ProcessGroupByFields(const proto::plan::QueryPlanNode& query,
                    "but is:{}",
                    input_field_id);
         auto field_id = FieldId(input_field_id);
-        auto field_type = schema->GetFieldType(field_id);
+        auto field_type = AggregationInputType(schema, field_id);
         auto field_name = schema->GetFieldName(field_id);
         groupingKeys.emplace_back(
             std::make_shared<const expr::FieldAccessTypeExpr>(
@@ -466,7 +478,7 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                        "positive or zero, but is:{}",
                        input_agg_field_id);
             auto field_id = FieldId(input_agg_field_id);
-            auto field_type = schema->GetFieldType(field_id);
+            auto field_type = AggregationInputType(schema, field_id);
             auto field_name = schema->GetFieldName(field_id);
             auto agg_input = std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id);

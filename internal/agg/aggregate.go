@@ -22,7 +22,7 @@ const (
 var (
 	// Define the regular expression pattern once to avoid repeated concatenation.
 	aggregationTypes   = kSum + `|` + kCount + `|` + kAvg + `|` + kMin + `|` + kMax
-	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*([\w\*]*)\s*\)$`)
+	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*(\*|\w+(?:\[\w+\])?)\s*\)$`)
 )
 
 // MatchAggregationExpression return isAgg, operator name, operator parameter

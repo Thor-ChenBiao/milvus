@@ -213,11 +213,42 @@ func isSupportedGroupByFieldType(dt schemapb.DataType) bool {
 	}
 }
 
+// Each aggregate row describes one element of one StructArray. Never
+// implicitly zip unrelated arrays, even if their lengths happen to match.
+func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.QueryPlanNode) error {
+	if len(schema.GetStructArrayFields()) == 0 {
+		return nil
+	}
+	used := make(map[int64]bool)
+	for _, id := range query.GetGroupByFieldIds() {
+		used[id] = true
+	}
+	for _, op := range query.GetAggregates() {
+		used[op.GetFieldId()] = true
+	}
+	scope := query.GetPredicates().GetElementFilterExpr().GetStructName()
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, field := range parent.GetFields() {
+			if !used[field.GetFieldID()] {
+				continue
+			}
+			if scope != "" && scope != parent.GetName() {
+				return merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, parent.GetName())
+			}
+			if field.GetDataType() != schemapb.DataType_Array || field.GetElementType() == schemapb.DataType_Array {
+				return merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
+			}
+			scope = parent.GetName()
+		}
+	}
+	return nil
+}
+
 func validateGroupByFieldSchema(field *schemapb.FieldSchema) error {
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("group by field schema is nil")
 	}
-	if !isSupportedGroupByFieldType(field.GetDataType()) {
+	if !isSupportedGroupByFieldType(agg.ProjectionType(field)) {
 		return merr.WrapErrParameterInvalidMsg(
 			"group by field %s has unsupported data type %s", field.GetName(), field.GetDataType().String(),
 		)
@@ -231,7 +262,7 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 	}
 
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema, len(schema.Fields))
-	for _, field := range schema.Fields {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		fieldNameToSchema[field.Name] = field
 	}
 
@@ -663,6 +694,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
+	if err := validateAggregateScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
+		return err
+	}
 
 	// Validate ORDER BY fields compatibility with GROUP BY
 	// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results

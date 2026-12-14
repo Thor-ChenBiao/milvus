@@ -131,6 +131,21 @@ PhyProjectNode::PhyProjectNode(
 void
 PhyProjectNode::AddInput(milvus::RowVectorPtr& input) {
     input_ = std::move(input);
+    const auto schema = query_context_->get_schema_snapshot();
+    for (size_t i = 0; i < fields_to_project_.size(); ++i) {
+        auto id = fields_to_project_[i];
+        if (id == SegmentOffsetFieldID || id == ElementIndexFieldID ||
+            !schema->has_field(id)) {
+            continue;
+        }
+        const auto& field = (*schema)[id];
+        if (field.get_data_type() == DataType::ARRAY &&
+            OutputType()->column_type(i) != DataType::ARRAY &&
+            GetStructNameForArrayField(field).has_value()) {
+            element_field_ = id;
+            break;
+        }
+    }
 }
 
 RowVectorPtr
@@ -141,6 +156,10 @@ PhyProjectNode::GetOutput() {
     auto col_input = GetColumnVector(input_);
     // raw data view
     TargetBitmapView raw_data_view(col_input->GetRawData(), col_input->size());
+
+    if (element_field_.has_value()) {
+        return ProjectElements(raw_data_view);
+    }
 
     // When no fields need to be projected (e.g., count(*) only), count valid
     // logical rows directly from the bitmap.  For element-level bitmaps this is

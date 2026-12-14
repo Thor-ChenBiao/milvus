@@ -220,7 +220,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 		} else {
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
+					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, agg.ProjectionType(aggField))
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}

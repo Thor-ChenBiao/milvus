@@ -66,13 +66,16 @@ func (reducer *GroupAggReducer) EmptyAggResult() (*AggregationResult, error) {
 		if err != nil {
 			return err
 		}
+		if dt := ProjectionType(field); dt != field.GetDataType() {
+			field = &schemapb.FieldSchema{FieldID: field.GetFieldID(), Name: field.GetName(), DataType: dt}
+		}
 		emptyFieldData, err := typeutil.GenEmptyFieldData(field)
 		if err != nil {
 			return err
 		}
 		// GenEmptyFieldData backs Timestamptz with LongData, but segcore emits
 		// TimestamptzData. The reducer copies the first input's layout, so match it.
-		if field.GetDataType() == schemapb.DataType_Timestamptz {
+		if ProjectionType(field) == schemapb.DataType_Timestamptz {
 			emptyFieldData.GetScalars().Data = &schemapb.ScalarField_TimestamptzData{
 				TimestamptzData: &schemapb.TimestamptzArray{Data: nil},
 			}
@@ -95,7 +98,7 @@ func (reducer *GroupAggReducer) EmptyAggResult() (*AggregationResult, error) {
 			if err != nil {
 				return nil, merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
 			}
-			resultType, err = getAggregateResultType(agg.GetOp(), field.GetDataType())
+			resultType, err = getAggregateResultType(agg.GetOp(), ProjectionType(field))
 			if err != nil {
 				return nil, merr.Wrapf(err, "failed to get result type for aggregate fieldID %d", agg.GetFieldId())
 			}
@@ -247,7 +250,7 @@ func (reducer *GroupAggReducer) validateAggregationResults(results []*Aggregatio
 		if err != nil {
 			return merr.Wrapf(err, "failed to get field schema for groupBy fieldID %d", fieldID)
 		}
-		expectedTypes = append(expectedTypes, field.GetDataType())
+		expectedTypes = append(expectedTypes, ProjectionType(field))
 	}
 
 	// Add types for aggregates
@@ -261,7 +264,7 @@ func (reducer *GroupAggReducer) validateAggregationResults(results []*Aggregatio
 			if err != nil {
 				return merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
 			}
-			expectedType, err = getAggregateResultType(agg.GetOp(), field.GetDataType())
+			expectedType, err = getAggregateResultType(agg.GetOp(), ProjectionType(field))
 			if err != nil {
 				return merr.Wrapf(err, "failed to get aggregate result type for aggregate fieldID %d", agg.GetFieldId())
 			}
