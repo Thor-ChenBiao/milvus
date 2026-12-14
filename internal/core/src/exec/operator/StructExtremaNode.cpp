@@ -70,9 +70,10 @@ class RankedKeys {
         if (entries_.empty()) {
             return nullptr;
         }
-        auto keys =
+        ColumnVectorPtr keys =
             std::make_shared<ColumnVector>(DataType::INT64, entries_.size());
-        auto values = std::make_shared<ColumnVector>(type, entries_.size());
+        ColumnVectorPtr values =
+            std::make_shared<ColumnVector>(type, entries_.size());
         size_t i = 0;
         for (auto [rank, pk] : entries_) {
             keys->SetValueAt<int64_t>(i, pk);
