@@ -158,6 +158,17 @@ func buildGroupByPipeline(
 	return b.Build()
 }
 
+// Ordered struct groups need complete aggregate values before ranking.
+func buildOrderedStructPipeline(schema *schemapb.CollectionSchema, limit, offset int64,
+	groupByFieldIDs []int64, aggregates []*planpb.Aggregate, order *structGroupOrder,
+) *QueryPipeline {
+	b := queryutil.NewPipelineBuilder("proxy-query-struct-group-order")
+	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, order.projection))
+	b.Add(queryutil.OpOrderByLimit, ch(chanReduced), ch(chanSorted), queryutil.NewOrderByLimitOperatorWithPositions(order.fields, order.positions, limit+offset))
+	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewSliceOperator(limit, offset))
+	return &QueryPipeline{pipeline: b.Build(), schema: schema}
+}
+
 // buildGroupByOrderByPipeline: reduce_by_groups(raw) -> order -> slice -> agg_remap -> output
 func buildGroupByOrderByPipeline(
 	schema *schemapb.CollectionSchema,

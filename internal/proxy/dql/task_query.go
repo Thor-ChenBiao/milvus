@@ -96,6 +96,8 @@ type QueryTask struct {
 	resolvedTimezoneStr  string
 	storageCost          segcore.StorageCost
 	aggregationFieldMap  *agg.AggregationFieldMap
+	structAggregation    bool
+	structOrder          *structGroupOrder
 	chMgr                channelmgr.ChannelsMgr
 }
 
@@ -215,9 +217,9 @@ func isSupportedGroupByFieldType(dt schemapb.DataType) bool {
 
 // Each aggregate row describes one element of one StructArray. Never
 // implicitly zip unrelated arrays, even if their lengths happen to match.
-func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.QueryPlanNode) error {
-	if len(schema.GetStructArrayFields()) == 0 {
-		return nil
+func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.QueryPlanNode) (bool, error) {
+	if len(schema.GetStructArrayFields()) == 0 || (len(query.GetGroupByFieldIds()) == 0 && len(query.GetAggregates()) == 0) {
+		return false, nil
 	}
 	used := make(map[int64]bool)
 	for _, id := range query.GetGroupByFieldIds() {
@@ -226,6 +228,7 @@ func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.Que
 	for _, op := range query.GetAggregates() {
 		used[op.GetFieldId()] = true
 	}
+	nested := false
 	scope := query.GetPredicates().GetElementFilterExpr().GetStructName()
 	for _, parent := range schema.GetStructArrayFields() {
 		for _, field := range parent.GetFields() {
@@ -233,15 +236,16 @@ func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.Que
 				continue
 			}
 			if scope != "" && scope != parent.GetName() {
-				return merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, parent.GetName())
+				return false, merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, parent.GetName())
 			}
 			if field.GetDataType() != schemapb.DataType_Array || field.GetElementType() == schemapb.DataType_Array {
-				return merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
+				return false, merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
 			}
 			scope = parent.GetName()
+			nested = true
 		}
 	}
-	return nil
+	return nested, nil
 }
 
 func validateGroupByFieldSchema(field *schemapb.FieldSchema) error {
@@ -694,41 +698,53 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
-	if err := validateAggregateScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
-		return err
-	}
-
-	// Validate ORDER BY fields compatibility with GROUP BY
-	// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results
-	if err := validateOrderByFieldsWithGroupBy(
-		t.queryParams.orderByFields,
-		t.queryParams.groupByFields,
-		t.userAggregates,
-	); err != nil {
-		return err
-	}
-
-	// parse order by fields
-	orderByFields, err := translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, t.schema.CollectionSchema)
+	t.structAggregation, err = validateAggregateScope(t.schema.CollectionSchema, t.plan.GetQuery())
 	if err != nil {
 		return err
 	}
-	t.plan.GetQuery().OrderByFields = orderByFields
-	// Also populate on RetrieveRequest so QN/Delegator can read directly
-	// without re-parsing serialized_expr_plan.
-	t.OrderByFields = orderByFields
+	if t.structAggregation && len(groupByFieldsIDs) > 0 && len(t.queryParams.orderByFields) > 0 {
+		t.structOrder, err = planStructGroupOrder(t.schema.CollectionSchema, t.plan.GetQuery(),
+			originalOuputFields, t.queryParams.groupByFields, t.queryParams.orderByFields, t.userAggregates)
+		if err != nil {
+			return err
+		}
+		// Any group can become a winner after merging other segments.
+		t.Limit = typeutil.Unlimited
+	} else {
+		// Validate ORDER BY fields compatibility with GROUP BY
+		// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results
+		if err := validateOrderByFieldsWithGroupBy(
+			t.queryParams.orderByFields,
+			t.queryParams.groupByFields,
+			t.userAggregates,
+		); err != nil {
+			return err
+		}
 
+		// parse order by fields
+		orderByFields, err := translateOrderByFields(t.queryParams.orderByFields, groupByFieldsIDs, t.schema.CollectionSchema)
+		if err != nil {
+			return err
+		}
+		t.plan.GetQuery().OrderByFields = orderByFields
+		// Also populate on RetrieveRequest so QN/Delegator can read directly
+		// without re-parsing serialized_expr_plan.
+		t.OrderByFields = orderByFields
+	}
 	hasAgg := len(t.GroupByFieldIds) > 0 || len(t.Aggregates) > 0
 	// parse output field ids
 	if hasAgg {
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
-		aggFieldMap, err := agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
-		if err != nil {
-			return merr.WrapErrParameterInvalidMsg(err.Error())
+		if t.structOrder != nil {
+			t.aggregationFieldMap = t.structOrder.projection
+		} else {
+			t.aggregationFieldMap, err = agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
+			if err != nil {
+				return merr.WrapErrParameterInvalidMsg(err.Error())
+			}
 		}
-		t.aggregationFieldMap = aggFieldMap
 	} else {
 		outputFieldIDs, err := translateToOutputFieldIDs(t.translatedOutputFields, schema.CollectionSchema)
 		if err != nil {
@@ -921,7 +937,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Both are safe without a limit, so exempt them from the limit requirement.
 	hasAgg := len(t.userAggregates) > 0
 
-	if userPlanAlwaysTrue && t.Limit == typeutil.Unlimited && !hasAgg {
+	if userPlanAlwaysTrue && t.Limit == typeutil.Unlimited && !hasAgg && t.structOrder == nil {
 		return merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
 	}
 
@@ -1147,20 +1163,26 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
-	pipeline, err := NewQueryPipeline(
-		t.schema.CollectionSchema,
-		t.queryParams.limit,
-		t.queryParams.offset,
-		t.queryParams.reduceType,
-		orderByFields,
-		t.GetGroupByFieldIds(),
-		t.GetAggregates(),
-		t.aggregationFieldMap,
-		filterSystemFields(t.GetOutputFieldsId()),
-	)
-	if err != nil {
-		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
-		return err
+	var pipeline *QueryPipeline
+	if t.structOrder != nil {
+		pipeline = buildOrderedStructPipeline(t.schema.CollectionSchema, t.queryParams.limit,
+			t.queryParams.offset, t.GetGroupByFieldIds(), t.GetAggregates(), t.structOrder)
+	} else {
+		pipeline, err = NewQueryPipeline(
+			t.schema.CollectionSchema,
+			t.queryParams.limit,
+			t.queryParams.offset,
+			t.queryParams.reduceType,
+			orderByFields,
+			t.GetGroupByFieldIds(),
+			t.GetAggregates(),
+			t.aggregationFieldMap,
+			filterSystemFields(t.GetOutputFieldsId()),
+		)
+		if err != nil {
+			log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
+			return err
+		}
 	}
 	t.result, err = pipeline.Execute(ctx, toReduceResults)
 	if err != nil {
@@ -1180,7 +1202,13 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
-	if !t.reQuery {
+	if t.structOrder != nil && len(t.result.FieldsData) > t.structOrder.visible {
+		t.result.FieldsData = t.result.FieldsData[:t.structOrder.visible]
+	}
+	if t.structAggregation {
+		// Group keys are scalar columns. Do not rebuild StructArray values.
+		t.result.OutputFields = t.request.GetOutputFields()
+	} else if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
 
