@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Struct groups must be ranked on final values, including AVG after merging
@@ -77,4 +78,32 @@ func planStructGroupOrder(schema *schemapb.CollectionSchema, query *planpb.Query
 		positions[i] = int(f.FieldID)
 	}
 	return &structGroupOrder{fields: fields, positions: positions, projection: projection, visible: len(outputs)}, nil
+}
+
+// extremaOrder maps final result positions back to physical fields. An extremum
+// is attained by one input, so the best k distinct keys of each segment suffice
+// under the same total order. SUM, COUNT and AVG do not have this property.
+func (order *structGroupOrder) extremaOrder(schema *schemapb.CollectionSchema, query *planpb.QueryPlanNode) []*planpb.OrderByField {
+	if len(query.GetGroupByFieldIds()) != 1 || len(query.GetAggregates()) != 1 || len(order.fields) != 2 ||
+		order.projection.IndexAt(order.positions[0]) != 1 || order.projection.IndexAt(order.positions[1]) != 0 ||
+		!order.fields[1].Ascending || query.GetPredicates().GetElementFilterExpr() == nil {
+		return nil
+	}
+	pk := typeutil.GetFieldByID(schema, query.GroupByFieldIds[0])
+	op := query.GetAggregates()[0]
+	asc := order.fields[0].Ascending
+	if !(op.GetOp() == planpb.AggregateOp_max && !asc || op.GetOp() == planpb.AggregateOp_min && asc) {
+		return nil
+	}
+	value := typeutil.GetFieldByID(schema, op.GetFieldId())
+	if !pk.GetIsPrimaryKey() || pk.GetDataType() != schemapb.DataType_Int64 ||
+		value.GetDataType() != schemapb.DataType_Array || value.GetElementNullable() ||
+		!typeutil.IsStructSubField(value.GetName()) ||
+		(value.GetElementType() != schemapb.DataType_Float && value.GetElementType() != schemapb.DataType_Double) {
+		return nil
+	}
+	return []*planpb.OrderByField{
+		{FieldId: value.GetFieldID(), Ascending: asc, NullsFirst: order.fields[0].NullsFirst},
+		{FieldId: pk.GetFieldID(), Ascending: true},
+	}
 }

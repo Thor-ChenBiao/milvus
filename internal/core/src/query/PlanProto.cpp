@@ -51,6 +51,7 @@
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
+#include "plan/StructExtremaNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
@@ -491,6 +492,41 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
             insert_project_field_if_not_exist(field_id, field_name, field_type);
         }
     }
+}
+
+// A key outside the local top k already has k distinct keys ahead
+// of it. Merging MAX DESC (or MIN ASC) can only improve those keys.
+static bool
+CanRankStructExtrema(const planpb::QueryPlanNode& query,
+                     const SchemaPtr& schema) {
+    if (query.limit() <= 0 || query.group_by_field_ids_size() != 1 ||
+        query.aggregates_size() != 1 || query.order_by_fields_size() != 2 ||
+        !query.predicates().has_element_filter_expr()) {
+        return false;
+    }
+    auto key = FieldId(query.group_by_field_ids(0));
+    const auto& op = query.aggregates(0);
+    auto value = FieldId(op.field_id());
+    const auto& first = query.order_by_fields(0);
+    const auto& second = query.order_by_fields(1);
+    if (schema->get_primary_field_id() != key ||
+        schema->GetFieldType(key) != DataType::INT64 ||
+        first.field_id() != value.get() || second.field_id() != key.get() ||
+        !second.ascending() || !schema->has_field(value) ||
+        !((op.op() == planpb::max && !first.ascending()) ||
+          (op.op() == planpb::min && first.ascending()))) {
+        return false;
+    }
+    const auto& field = (*schema)[value];
+    if (field.get_data_type() != DataType::ARRAY ||
+        field.is_native_list_array()) {
+        return false;
+    }
+    auto parent = GetStructNameForArrayField(field);
+    return parent &&
+           *parent == query.predicates().element_filter_expr().struct_name() &&
+           (field.get_element_type() == DataType::FLOAT ||
+            field.get_element_type() == DataType::DOUBLE);
 }
 
 // Helper function to build ProjectNode and AggregationNode
@@ -957,6 +993,7 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
+        const bool rank_extrema = CanRankStructExtrema(query, schema);
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;
@@ -992,12 +1029,24 @@ ProtoParser::RetrievePlanNodeFromProto(
                                                 std::move(project_id_list),
                                                 std::move(project_name_list),
                                                 std::move(project_type_list));
+            if (rank_extrema) {
+                const auto& op = query.aggregates(0);
+                plannode = std::make_shared<plan::StructExtremaNode>(
+                    plan::GetNextPlanNodeId(),
+                    plannode->output_type(),
+                    sources,
+                    FieldId(query.group_by_field_ids(0)),
+                    FieldId(op.field_id()),
+                    op.op() == planpb::max,
+                    query.limit());
+                plan_node->has_order_by_ = true;
+            }
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
         }
 
         // 5. Build OrderByNode if needed
         auto order_by_field_count = query.order_by_fields_size();
-        if (order_by_field_count > 0) {
+        if (order_by_field_count > 0 && !rank_extrema) {
             // Without aggregation, the source is MvccNode which has
             // no output_type (bitmap-only). Insert a ProjectNode to
             // materialize column data so OrderByNode can sort it.

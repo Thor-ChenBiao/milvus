@@ -85,3 +85,35 @@ func TestStructCountRanksMergedGroups(t *testing.T) {
 		require.Equal(t, want, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	}
 }
+
+func TestSegmentExtremumOrder(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "items", Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "items[v]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float},
+		}}},
+	}
+	for _, tc := range []struct {
+		op, direction string
+		push          bool
+	}{
+		{"max", "desc", true}, {"min", "asc", true}, {"min", "desc", false}, {"max", "asc", false},
+		{"avg", "desc", false}, {"sum", "desc", false}, {"count", "desc", false},
+	} {
+		expr := tc.op + "(items[v])"
+		aggs, err := agg.NewAggregate(tc.op, 101, expr, schemapb.DataType_Float)
+		require.NoError(t, err)
+		q := &planpb.QueryPlanNode{GroupByFieldIds: []int64{100}, Aggregates: agg.AggregatesToPB(aggs),
+			Predicates: &planpb.Expr{Expr: &planpb.Expr_ElementFilterExpr{ElementFilterExpr: &planpb.ElementFilterExpr{StructName: "items"}}}}
+		order, err := planStructGroupOrder(schema, q, []string{expr, "id"}, []string{"id"}, []string{expr + ":" + tc.direction}, aggs)
+		require.NoError(t, err)
+		pushed := order.extremaOrder(schema, q)
+		require.Equal(t, tc.push, len(pushed) > 0, expr)
+		if tc.push {
+			require.Equal(t, int64(101), pushed[0].GetFieldId())
+			require.Equal(t, int64(100), pushed[1].GetFieldId())
+			order.fields[1].Ascending = false
+			require.Empty(t, order.extremaOrder(schema, q))
+		}
+	}
+}

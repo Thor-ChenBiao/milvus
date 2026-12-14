@@ -708,8 +708,14 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		if err != nil {
 			return err
 		}
-		// Any group can become a winner after merging other segments.
-		t.Limit = typeutil.Unlimited
+		// The physical segment plan can prune only when a global winner
+		// must also win locally. Keep the normal final reduction at the proxy.
+		localOrder := t.structOrder.extremaOrder(t.schema.CollectionSchema, t.plan.GetQuery())
+		if len(localOrder) > 0 && t.Limit > 0 && t.Limit <= paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64() {
+			t.plan.GetQuery().OrderByFields = localOrder
+		} else {
+			t.Limit = typeutil.Unlimited
+		}
 	} else {
 		// Validate ORDER BY fields compatibility with GROUP BY
 		// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results

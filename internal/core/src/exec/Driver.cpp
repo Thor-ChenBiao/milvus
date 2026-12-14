@@ -42,6 +42,7 @@
 #include "exec/operator/MvccNode.h"
 #include "exec/operator/Operator.h"
 #include "exec/operator/ProjectNode.h"
+#include "exec/operator/StructExtremaNode.h"
 #include "exec/operator/RandomSampleNode.h"
 #include "exec/operator/RescoresNode.h"
 #include "exec/operator/SearchGroupByNode.h"
@@ -106,6 +107,11 @@ DriverFactory::CreateDriver(
             tracer::AddEvent("create_operator: SearchGroupByNode");
             operators.push_back(std::make_shared<PhySearchGroupByNode>(
                 id, ctx.get(), searchGroupByNode));
+        } else if (auto extrema =
+                       std::dynamic_pointer_cast<const plan::StructExtremaNode>(
+                           plannode)) {
+            operators.push_back(
+                std::make_shared<PhyStructExtremaNode>(id, ctx.get(), extrema));
         } else if (auto queryGroupByNode =
                        std::dynamic_pointer_cast<const plan::AggregationNode>(
                            plannode)) {
