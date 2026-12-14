@@ -189,7 +189,9 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
         if constexpr (filter_type == FilterType::sequential &&
                       std::is_same_v<ProbePolicy, RoaringMembershipProbe> &&
                       std::is_same_v<T, int64_t>) {
-            if (!has_bitmap_input && !valid_data) {
+            // Sample two adjacent pairs so unique keys keep the scalar loop.
+            if (!has_bitmap_input && !valid_data && size >= 3 &&
+                (data[0] == data[1] || data[1] == data[2])) {
                 ProbeInt64Runs(probe_, data, size, res);
                 processed_cursor += size;
                 return;
