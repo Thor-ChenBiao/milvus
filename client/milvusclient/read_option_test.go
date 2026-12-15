@@ -19,6 +19,7 @@ package milvusclient
 import (
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -305,6 +306,46 @@ func (s *SearchOptionSuite) TestQueryOrderByFields() {
 	s.Equal("category:desc,region:asc", queryParams[spOrderByFields])
 	s.Equal("3", queryParams[spOffset])
 	s.Equal("10", queryParams[spLimit])
+}
+
+func (s *SearchOptionSuite) TestQueryGroupByFields() {
+	opt := NewQueryOption("logs").
+		WithGroupByFields("region", "service").
+		WithOutputFields("region", "service", "avg(latency)").
+		WithOrderByFields("avg(latency):desc")
+	req, err := opt.Request()
+	s.Require().NoError(err)
+	params := entity.KvPairsMap(req.GetQueryParams())
+	s.Equal("region,service", params["group_by_fields"])
+	s.Equal("avg(latency):desc", params["order_by_fields"])
+	s.Equal([]string{"region", "service", "avg(latency)"}, req.GetOutputFields())
+
+	req, err = opt.WithGroupByFields().Request()
+	s.Require().NoError(err)
+	s.NotContains(entity.KvPairsMap(req.GetQueryParams()), "group_by_fields")
+}
+
+func TestQueryOptionConcurrentRequest(t *testing.T) {
+	plain := NewQueryOption("logs").WithLimit(20)
+	grouped := NewQueryOption("logs").WithLimit(20).
+		WithGroupByFields("service").WithTimezone("UTC").WithIgnoreGrowing(false)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			req, err := plain.Request()
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]string{spLimit: "20"}, entity.KvPairsMap(req.GetQueryParams()))
+
+			req, err = grouped.Request()
+			assert.NoError(t, err)
+			assert.Equal(t, map[string]string{
+				spLimit: "20", spGroupByFields: "service", spTimezone: "UTC", spIgnoreGrowing: "false",
+			}, entity.KvPairsMap(req.GetQueryParams()))
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, map[string]string{spLimit: "20"}, grouped.queryParams)
 }
 
 func (s *SearchOptionSuite) TestNewDQLParams() {

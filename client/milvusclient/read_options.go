@@ -920,23 +920,16 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Multiple requests can share a configured option. Keep derived parameters local.
+	params := entity.MapKvPairs(opt.queryParams)
 	if opt.timezone != "" {
-		if opt.queryParams == nil {
-			opt.queryParams = make(map[string]string)
-		}
-		opt.queryParams[spTimezone] = opt.timezone
+		params = append(params, &commonpb.KeyValuePair{Key: spTimezone, Value: opt.timezone})
 	}
 	if opt.ignoreGrowingSet {
-		if opt.queryParams == nil {
-			opt.queryParams = make(map[string]string)
-		}
-		opt.queryParams[spIgnoreGrowing] = strconv.FormatBool(opt.ignoreGrowing)
+		params = append(params, &commonpb.KeyValuePair{Key: spIgnoreGrowing, Value: strconv.FormatBool(opt.ignoreGrowing)})
 	}
 	if len(opt.groupByFields) > 0 {
-		if opt.queryParams == nil {
-			opt.queryParams = make(map[string]string)
-		}
-		opt.queryParams[spGroupByFields] = strings.Join(opt.groupByFields, ",")
+		params = append(params, &commonpb.KeyValuePair{Key: spGroupByFields, Value: strings.Join(opt.groupByFields, ",")})
 	}
 	req := &milvuspb.QueryRequest{
 		FunctionChains: chains,
@@ -948,7 +941,7 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 		OutputFields:   opt.outputFields,
 
 		Expr:                  opt.expr,
-		QueryParams:           entity.MapKvPairs(opt.queryParams),
+		QueryParams:           params,
 		ConsistencyLevel:      opt.consistencyLevel.CommonConsistencyLevel(),
 		UseDefaultConsistency: opt.useDefaultConsistencyLevel,
 	}
@@ -1001,9 +994,10 @@ func (opt *queryOption) WithLimit(limit int) *queryOption {
 	return opt
 }
 
-// WithOrderByFields sorts query results by the given scalar fields.
-// Each spec is "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
-// The server requires an explicit limit when order-by fields are set.
+// WithOrderByFields sorts query results by scalar fields. Grouped queries can
+// also sort by aggregate expressions such as "avg(latency):desc".
+// Directions default to ascending. Ordering by an aggregate allows an omitted
+// limit and does not require projecting the sort expression.
 func (opt *queryOption) WithOrderByFields(fields ...string) *queryOption {
 	if opt.queryParams == nil {
 		opt.queryParams = make(map[string]string)

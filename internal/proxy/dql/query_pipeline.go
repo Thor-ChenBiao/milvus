@@ -136,7 +136,7 @@ func buildPercentilePipeline(
 		queryutil.OpReduceByGroups,
 		in(),
 		out(),
-		newPercentileReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescanPercentile),
+		newPercentileReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, nil, rescanPercentile),
 	)
 	return builder.Build(), nil
 }
@@ -301,7 +301,7 @@ func newPercentileReduceOperator(
 	orderPositions []int,
 	groupByFieldIDs []int64,
 	aggregates []*planpb.Aggregate,
-	outputMap *agg.AggregationFieldMap,
+	outputMap, scalarOrderMap *agg.AggregationFieldMap,
 	rescanPercentile agg.PercentileRescan,
 ) queryutil.Operator {
 	return queryutil.NewLambdaOperator(queryutil.OpReduceByGroups, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
@@ -329,8 +329,17 @@ func newPercentileReduceOperator(
 			if limit > 0 {
 				topK = offset + limit
 			}
+			orderFields := reduced.GetFieldDatas()
+			if scalarOrderMap != nil {
+				// Rank by final values (e.g. sum/count for AVG), keeping the
+				// original row indices aligned with the percentile summaries.
+				orderFields, err = scalarOrderMap.Finalize(orderFields)
+				if err != nil {
+					return nil, err
+				}
+			}
 			indices, err = queryutil.SelectTopKRowIndices(
-				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
+				&internalpb.RetrieveResults{FieldsData: orderFields},
 				orderByFields,
 				orderPositions,
 				topK,

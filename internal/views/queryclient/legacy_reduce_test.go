@@ -28,6 +28,36 @@ func shardTestField(id int64, values ...int64) *schemapb.FieldData {
 	return &schemapb.FieldData{FieldId: id, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
 }
 
+func TestLegacyFloatGroupMergeUsesWorkerIdentity(t *testing.T) {
+	id := qviews.ShardID{ReplicaID: 1, VChannel: "test"}
+	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{}}
+	req := &LegacyQueryRequest{StableGroupOrder: true, Req: &internalpb.RetrieveRequest{
+		CollectQueryReadUsage: true, GroupByFieldIds: []int64{100}, Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}},
+	}, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "value", DataType: schemapb.DataType_Double},
+	}}}
+	totals := []float64{1e16, -1e16, 1}
+	for _, arrival := range [][]int{{0, 1, 2}, {2, 0, 1}, {1, 2, 0}} {
+		c := newLegacyQueryCollector()
+		shardReq := &ShardQueryRequest{Reducer: c, StableGroupOrder: true}
+		for _, i := range arrival {
+			sums := &schemapb.FieldData{FieldId: 101, Type: schemapb.DataType_Double, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: totals[i : i+1]}}}}}
+			resp := &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{shardTestField(100, 1), sums}}}
+			resp.LegacyResults.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{
+				DataBytes: uint64(i + 1), ValidityBits: map[int64]uint64{101: 3},
+			}}
+			require.NoError(t, shardReq.addWorker(id, qviews.NewQueryNode(int64(i)), resp))
+		}
+		r, err := c.Reduce(t.Context(), req, []ShardPlan{plan})
+		require.NoError(t, err)
+		require.Len(t, r, 1)
+		usage := r[0].GetCostAggregation().GetQueryReadUsage()
+		require.EqualValues(t, 6, usage.GetDataBytes())
+		require.EqualValues(t, 9, usage.GetValidityBits()[101])
+		require.Equal(t, []float64{1}, r[0].GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+	}
+}
+
 func shardTestPercentileField(rows ...[]int64) *schemapb.FieldData {
 	values := make([]*schemapb.ScalarField, len(rows))
 	for i, row := range rows {
