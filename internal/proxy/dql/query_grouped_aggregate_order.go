@@ -142,6 +142,36 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	return plan, nil
 }
 
+// hintExtrema allows local pruning only when one segment can witness the
+// winning value and the tie order is identical at every reduction level.
+// The worker row limit stays unlimited, even when a worker ignores the hint.
+func (o *groupedAggregateOrder) hintExtrema(q *planpb.QueryPlanNode, schema *typeutil.SchemaHelper, k int64) {
+	if k <= 0 || len(q.GetGroupByFieldIds()) != 1 || len(q.GetAggregates()) != 1 || len(o.order) != 2 {
+		return
+	}
+	metric, key := o.order[0], o.order[1]
+	if metric.FieldID >= 0 || !key.Ascending || key.FieldID != q.GroupByFieldIds[0] {
+		return
+	}
+	op := q.Aggregates[0]
+	maxDesc := op.GetOp() == planpb.AggregateOp_max && !metric.Ascending
+	minAsc := op.GetOp() == planpb.AggregateOp_min && metric.Ascending
+	if !maxDesc && !minAsc {
+		return
+	}
+	pk, err := schema.GetPrimaryKeyField()
+	if err != nil || pk.GetFieldID() != key.FieldID || pk.GetDataType() != schemapb.DataType_Int64 {
+		return
+	}
+	field, err := schema.GetFieldFromID(op.GetFieldId())
+	if err != nil || field.GetDataType() != schemapb.DataType_Array || field.GetNullable() || field.GetElementNullable() {
+		return
+	}
+	if typeutil.IsFloatingType(agg.ProjectionType(field)) {
+		op.ExtremaTopk = k
+	}
+}
+
 func (o *groupedAggregateOrder) pipeline(schema *schemapb.CollectionSchema, groupIDs []int64, aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap, limit, offset int64, rescan agg.PercentileRescan,
 ) *QueryPipeline {

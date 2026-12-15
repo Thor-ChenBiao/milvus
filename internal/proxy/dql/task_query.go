@@ -665,6 +665,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		return err
 	}
 	t.plan.GetQuery().OrderByFields = t.OrderByFields
+	if t.aggregateOrder != nil && t.queryParams.limit > 0 {
+		t.aggregateOrder.hintExtrema(t.plan.GetQuery(), schema.SchemaHelper, t.queryParams.offset+t.queryParams.limit)
+	}
 	if agg.HasPercentile(t.Aggregates) {
 		if t.viewQueryClient == nil {
 			return merr.Wrap(merr.ErrServiceUnimplemented, "percentile requires QueryView")

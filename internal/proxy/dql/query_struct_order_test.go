@@ -20,11 +20,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -157,5 +159,76 @@ func TestStructOrderValidatesHiddenFields(t *testing.T) {
 		})
 		task.schema = mustNewSchemaInfo(schema)
 		require.ErrorContains(t, task.createPlan(t.Context()), tc.message)
+	}
+}
+
+func TestStructExtremaPlan(t *testing.T) {
+	const maxScore = "max(items[score])"
+	for _, tc := range []struct {
+		name, group, metric, direction, tie string
+		want                                int64
+	}{
+		{"max", "pk", maxScore, "desc", "", 2520},
+		{"min", "pk", "min(items[score])", "asc", "pk:asc", 2520},
+		{"descending key", "pk", maxScore, "desc", "pk:desc", 0},
+		{"max ascending", "pk", maxScore, "asc", "", 0},
+		{"min descending", "pk", "min(items[score])", "desc", "", 0},
+		{"sum", "pk", "sum(items[score])", "desc", "", 0},
+		{"avg", "pk", "avg(items[score])", "desc", "", 0},
+		{"count", "pk", "count(items[score])", "desc", "", 0},
+		{"integer value", "pk", "max(items[qty])", "desc", "", 0},
+		{"non-primary group", "val", maxScore, "desc", "", 0},
+		{"child group", "items[tag]", maxScore, "desc", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			order := []string{tc.metric + ":" + tc.direction}
+			if tc.tie != "" {
+				order = append(order, tc.tie)
+			}
+			task := newStructOrderTask(t, tc.group, []string{tc.group, tc.metric}, order, 2499, 21)
+			require.NoError(t, task.createPlan(t.Context()))
+			require.EqualValues(t, typeutil.Unlimited, task.Limit)
+			task.plan.GetQuery().Limit = task.Limit
+			wire, _, err := MarshalPlanWithMembershipFilterSizeLimit(task.plan, 0)
+			require.NoError(t, err)
+			var plan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(wire, &plan))
+			q := plan.GetQuery()
+			require.EqualValues(t, typeutil.Unlimited, q.GetLimit())
+			require.Empty(t, q.GetOrderByFields())
+			require.NotEmpty(t, q.GetAggregates())
+			for _, op := range q.GetAggregates() {
+				require.Equal(t, tc.want, op.GetExtremaTopk())
+			}
+		})
+	}
+}
+
+func TestStructExtremaEligibility(t *testing.T) {
+	const metric = "max(items[score])"
+	for _, tc := range []struct {
+		name   string
+		change func(*QueryTask)
+		want   int64
+	}{
+		{"hidden measure", func(*QueryTask) {}, 21},
+		{"unlimited", func(task *QueryTask) { task.queryParams.limit = typeutil.Unlimited }, 0},
+		{"nullable element", func(task *QueryTask) { task.schema.StructArrayFields[0].Fields[1].ElementNullable = true }, 0},
+		{"nullable array", func(task *QueryTask) { task.schema.StructArrayFields[0].Fields[1].Nullable = true }, 0},
+		{"multiple aggregates", func(task *QueryTask) { task.request.OutputFields = []string{"pk", "min(items[score])"} }, 0},
+		{"scalar", func(task *QueryTask) {
+			task.schema.Fields[1].DataType = schemapb.DataType_Float
+			task.queryParams.orderByFields = []string{"max(val):desc"}
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newStructOrderTask(t, "pk", []string{"pk"}, []string{metric + ":desc"}, 0, 21)
+			tc.change(task)
+			require.NoError(t, task.createPlan(t.Context()))
+			require.NotEmpty(t, task.Aggregates)
+			for _, op := range task.Aggregates {
+				require.Equal(t, tc.want, op.GetExtremaTopk())
+			}
+		})
 	}
 }
