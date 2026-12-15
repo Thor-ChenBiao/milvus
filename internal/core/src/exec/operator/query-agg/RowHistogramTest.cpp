@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <future>
 #include <map>
 #include <random>
 #include <thread>
@@ -152,40 +153,205 @@ TEST(RowHistogram, RejectLargeOrUnhelpfulSummaries) {
     EXPECT_FALSE(many.Add("over"));
 }
 
-TEST(RowHistogram, EvictionAndGenerationBoundaries) {
-    auto h = std::make_shared<Rows>();
-    Cache cache(h->Bytes());
-    auto a = std::make_shared<int>(1), b = std::make_shared<int>(2);
-    Cache::Key key{a, b, 1, 12}, other{a, b, 2, 12};
-    cache.Insert(key, h);
-    EXPECT_EQ(cache.Find(key), h);
-    EXPECT_FALSE(cache.Find({a, b, 1, 11}));
-    EXPECT_FALSE(cache.Find({b, a, 1, 12}));
-    cache.Insert(other, h);
-    EXPECT_FALSE(cache.Find(key));
-    EXPECT_EQ(cache.Find(other), h);
-    a.reset();
-    EXPECT_FALSE(cache.Find(other));
+TEST(RowHistogram, SamplesMultipleRegions) {
+    auto probe = [](bool skew, int labels, int rows) {
+        return WorthBuilding(rows, [&](int64_t begin, int64_t end, Builder& b) {
+            for (auto i = begin; i < end; ++i) {
+                const auto unique = skew && i >= rows * 2 / 3 ? 256 : labels;
+                for (int j = 0; j < 256; ++j) {
+                    if (!b.Add(std::to_string(j % unique))) {
+                        return false;
+                    }
+                }
+                if (!b.EndRow()) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    };
+    EXPECT_TRUE(probe(false, 5, 180000));
+    EXPECT_FALSE(probe(false, 256, 8192));
+    EXPECT_FALSE(probe(true, 5, 8192));
+    EXPECT_FALSE(probe(false, 48, 180000));
 }
 
-TEST(RowHistogram, ReadersHoldSnapshotAcrossEviction) {
-    auto h = std::make_shared<Rows>();
-    Cache cache(h->Bytes());
-    auto owner = std::make_shared<int>(1);
-    std::vector<std::thread> threads;
-    for (int i = 0; i < 8; ++i) {
-        threads.emplace_back([&, i]() {
-            Cache::Key key{owner, owner, i % 2, 20};
-            for (int n = 0; n < 500; ++n) {
-                cache.Insert(key, h);
-                auto value = cache.Find(key);
-                EXPECT_TRUE(!value || value == h);
-            }
-        });
+struct TestMemory final : Memory {
+    std::atomic<int64_t> loading{0};
+    std::atomic<int64_t> loaded{0};
+    std::atomic<int> attempts{0};
+    bool allow = true;
+
+    bool
+    Reserve(size_t bytes) override {
+        ++attempts;
+        if (allow) {
+            loading += bytes;
+        }
+        return allow;
     }
-    for (auto& t : threads) {
-        t.join();
+    void
+    Release(size_t bytes) override {
+        loading -= bytes;
     }
+    void
+    Charge(size_t bytes) override {
+        loaded += bytes;
+    }
+    void
+    Refund(size_t bytes) override {
+        loaded -= bytes;
+    }
+};
+
+using Path = Cache::Path;
+
+Cache::Build
+BuildRows() {
+    Builder b(2);
+    for (int row = 0; row < 2; ++row) {
+        for (int i = 0; i < 16; ++i) {
+            b.Add(row ? "x" : "y");
+        }
+        b.EndRow();
+    }
+    return {b.Finish(), true};
+}
+
+TEST(RowHistogram, RejectionIsSpecificToTheGenerationAndPrefixIsPrivate) {
+    auto memory = std::make_shared<TestMemory>();
+    Cache cache(Cache::kReservation, memory);
+    auto a = std::make_shared<int>(1);
+    auto b = std::make_shared<int>(2);
+    Cache::Key key{a, b, 1, 2};
+    auto check = []() {};
+    {
+        auto r = cache.Get(
+            key,
+            true,
+            []() { return Cache::Build{BuildRows().rows, false}; },
+            check);
+        EXPECT_EQ(r.path, Path::Rejected);
+        ASSERT_TRUE(r.rows);
+        EXPECT_GT(memory->loaded.load(), 0);
+        for (int i = 0; i < 30; ++i) {
+            auto next = cache.Get(key, true, BuildRows, check);
+            EXPECT_EQ(next.path, Path::Skip);
+            EXPECT_FALSE(next.rows);
+        }
+        EXPECT_EQ(memory->attempts.load(), 1);
+    }
+    EXPECT_EQ(memory->loaded.load(), 0);
+    EXPECT_EQ(cache.Get({a, b, 2, 2}, false, BuildRows, check).path,
+              Path::Scan);
+    EXPECT_EQ(cache.Get({a, b, 2, 2}, true, BuildRows, check).path,
+              Path::Built);
+    EXPECT_EQ(cache.Get({b, a, 1, 2}, true, BuildRows, check).path,
+              Path::Built);
+    EXPECT_EQ(cache.Get({a, b, 1, 3}, true, BuildRows, check).path,
+              Path::Built);
+}
+
+TEST(RowHistogram, PressureAndExceptionsDoNotPoisonCache) {
+    auto memory = std::make_shared<TestMemory>();
+    auto a = std::make_shared<int>(0);
+    Cache::Key key{a, a, 1, 2};
+    Cache cache(Cache::kReservation, memory);
+    auto check = []() {};
+    memory->allow = false;
+    EXPECT_EQ(cache.Get(key, true, BuildRows, check).path, Path::Pressure);
+    EXPECT_EQ(memory->loading.load(), 0);
+    memory->allow = true;
+    auto fail = []() -> Cache::Build { throw std::runtime_error("cancelled"); };
+    EXPECT_THROW(cache.Get(key, true, fail, check), std::runtime_error);
+    EXPECT_EQ(memory->loading.load(), 0);
+    EXPECT_EQ(memory->loaded.load(), 0);
+    auto built = cache.Get(key, true, BuildRows, check);
+    ASSERT_TRUE(built.rows);
+    EXPECT_EQ(built.path, Path::Built);
+    EXPECT_EQ(memory->attempts.load(), 3);
+    EXPECT_EQ(memory->loading.load(), 0);
+    EXPECT_EQ(memory->loaded.load(), built.rows->Bytes());
+    EXPECT_EQ(cache.Get(key, false, BuildRows, check).path, Path::Hit);
+}
+
+TEST(RowHistogram, PinnedReadersHoldBudgetUntilFinalRelease) {
+    auto memory = std::make_shared<TestMemory>();
+    auto a = std::make_shared<int>(1), b = std::make_shared<int>(2);
+    Cache::Summary reader;
+    auto check = []() {};
+    {
+        Cache cache(Cache::kReservation, memory);
+        reader = cache.Get({a, a, 1, 2}, true, BuildRows, check).rows;
+        ASSERT_TRUE(reader);
+        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, BuildRows, check).path,
+                  Path::Pressure);
+        a.reset();
+        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, BuildRows, check).path,
+                  Path::Pressure);
+        EXPECT_EQ(memory->loaded.load(), reader->Bytes());
+        reader.reset();
+        EXPECT_EQ(memory->loaded.load(), 0);
+        reader = cache.Get({b, b, 1, 2}, true, BuildRows, check).rows;
+        ASSERT_TRUE(reader);
+    }
+    EXPECT_EQ(memory->loaded.load(), reader->Bytes());
+    reader.reset();
+    EXPECT_EQ(memory->loaded.load(), 0);
+}
+
+TEST(RowHistogram, ConcurrentReadersShareOneBuildAndCanCancel) {
+    auto memory = std::make_shared<TestMemory>();
+    Cache cache(Cache::kReservation, memory);
+    auto a = std::make_shared<int>(1);
+    Cache::Key key{a, a, 1, 2};
+    std::promise<void> entered, release;
+    auto proceed = release.get_future().share();
+    auto builder = std::async(std::launch::async, [&]() {
+        return cache.Get(
+            key,
+            true,
+            [&]() {
+                entered.set_value();
+                proceed.wait();
+                return BuildRows();
+            },
+            []() {});
+    });
+    entered.get_future().wait();
+    EXPECT_EQ(memory->loading.load(), Cache::kReservation);
+    EXPECT_EQ(cache.Get(key, false, BuildRows, []() {}).path, Path::Scan);
+    EXPECT_THROW(cache.Get(key,
+                           true,
+                           BuildRows,
+                           []() { throw std::runtime_error("cancelled"); }),
+                 std::runtime_error);
+    std::vector<std::future<Cache::Result>> readers;
+    std::atomic<size_t> waiting{0};
+    for (int i = 0; i < 7; ++i) {
+        readers.push_back(std::async(std::launch::async, [&]() {
+            bool ready = false;
+            return cache.Get(key, true, BuildRows, [&]() {
+                if (!ready) {
+                    ready = true;
+                    ++waiting;
+                }
+            });
+        }));
+    }
+    for (int retry = 0; retry < 1000 && waiting != 7; ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    release.set_value();
+    auto first = builder.get();
+    EXPECT_EQ(first.path, Path::Built);
+    for (auto& f : readers) {
+        auto result = f.get();
+        EXPECT_EQ(result.path, Path::Joined);
+        EXPECT_EQ(result.rows, first.rows);
+    }
+    EXPECT_EQ(memory->attempts.load(), 1);
+    EXPECT_EQ(memory->loading.load(), 0);
 }
 
 }  // namespace

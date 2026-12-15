@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 
+#include "cachinglayer/Manager.h"
 #include "common/Array.h"
 #include "common/FieldData.h"
 #include "common/Schema.h"
@@ -35,6 +36,46 @@
 
 namespace milvus::exec {
 namespace {
+
+class HistogramMemory final : public histogram::Memory {
+ public:
+    HistogramMemory() : manager_(cachinglayer::Manager::GetInstance()) {
+    }
+    bool
+    Reserve(size_t bytes) override {
+        return manager_.ReserveLoadingResourceWithTimeout(
+            Usage(bytes), std::chrono::milliseconds(0));
+    }
+    void
+    Release(size_t bytes) override {
+        manager_.ReleaseLoadingResource(Usage(bytes));
+    }
+    void
+    Charge(size_t bytes) override {
+        manager_.ChargeLoadedResource(Usage(bytes));
+    }
+    void
+    Refund(size_t bytes) override {
+        manager_.RefundLoadedResource(Usage(bytes));
+    }
+
+ private:
+    static cachinglayer::ResourceUsage
+    Usage(size_t bytes) {
+        return cachinglayer::ResourceUsage(static_cast<int64_t>(bytes), 0);
+    }
+    cachinglayer::Manager& manager_;
+};
+
+template <histogram::Cache::Path path>
+void
+TracePath(const char* event) {
+    tracer::AddEvent(event);
+    static std::atomic_flag first = ATOMIC_FLAG_INIT;
+    if (!first.test_and_set(std::memory_order_relaxed)) {
+        LOG_INFO("{} (first occurrence)", event);
+    }
+}
 
 void
 CheckGroupCount(int64_t groups, int64_t limit) {
@@ -135,17 +176,22 @@ PhyStructCountNode::GetOutput() {
                "missing sealed StructArray column or mapping");
     const auto limit =
         segcore::SegcoreConfig::default_config().get_max_group_by_groups();
-    static histogram::Cache cache(128U << 20);
+    static histogram::Cache cache(128U << 20,
+                                  std::make_shared<HistogramMemory>());
     histogram::Cache::Key key{
         column, offsets, field_.get(), static_cast<size_t>(rows)};
-    auto summary = cache.Find(key);
-    auto scan = [&](int64_t first, bool build, auto&& add, auto&& end_row) {
+    auto scan = [&](int64_t first,
+                    int64_t last,
+                    bool build,
+                    bool sample,
+                    auto&& add,
+                    auto&& end_row) {
         auto* op = ctx->get_op_context();
-        while (first < rows) {
+        while (first < last) {
             checkCancellation(ctx);
             auto [chunk, pos] = snap->get_chunk_by_offset(field_, first, op);
             const int64_t size = snap->chunk_size(field_, chunk, op);
-            const auto n = std::min<int64_t>({2048, rows - first, size - pos});
+            const auto n = std::min<int64_t>({2048, last - first, size - pos});
             AssertInfo(pos >= 0 && n > 0, "invalid array chunk position");
             if (!build) {
                 int64_t j = 0;
@@ -171,7 +217,9 @@ PhyStructCountNode::GetOutput() {
                     const auto [start, end] = offsets->ElementIDRangeOfRow(row);
                     AssertInfo(end - start == values.length(),
                                "invalid label count");
-                    for (int32_t k = 0; k < end - start; ++k) {
+                    const int32_t stride =
+                        sample ? 1 + std::max(0, values.length() - 1) / 256 : 1;
+                    for (int64_t k = 0; k < end - start; k += stride) {
                         if (!add(values.get_data_unchecked<std::string_view>(
                                 k))) {
                             return false;
@@ -187,39 +235,69 @@ PhyStructCountNode::GetOutput() {
         return true;
     };
 
-    // Only admit dense scans of repeated values. Never store partial rows.
-    if (!summary && selected * 4 >= rows && rows <= 524288 &&
-        offsets->GetTotalElementCount() >= 16 * rows) {
-        histogram::Builder builder(rows);
-        if (scan(
-                0,
+    const bool eligible = selected * 4 >= rows && rows <= 524288 &&
+                          offsets->GetTotalElementCount() >= 16 * rows;
+    using Path = histogram::Cache::Path;
+    auto build = [&]() -> histogram::Cache::Build {
+        auto collect = [&](int64_t first,
+                           int64_t last,
+                           histogram::Builder& builder,
+                           bool sample) {
+            return scan(
+                first,
+                last,
                 true,
+                sample,
                 [&](std::string_view value) { return builder.Add(value); },
-                [&]() { return builder.EndRow(); })) {
-            summary = builder.Finish();
-            if (summary) {
-                cache.Insert(key, summary);
-                tracer::AddEvent("StructCount: build");
-                static std::atomic_flag logged_build = ATOMIC_FLAG_INIT;
-                if (!logged_build.test_and_set(std::memory_order_relaxed)) {
-                    LOG_INFO(
-                        "StructCount: first build rows={} entries={} bytes={}",
-                        rows,
-                        summary->entries.size(),
-                        summary->Bytes());
-                }
+                [&]() { return builder.EndRow(); });
+        };
+        if (!histogram::WorthBuilding(
+                rows,
+                [&](int64_t begin, int64_t end, histogram::Builder& sample) {
+                    return collect(begin, end, sample, true);
+                })) {
+            return {nullptr, false};
+        }
+        histogram::Builder builder(rows);
+        if (collect(0, rows, builder, false)) {
+            if (auto complete = builder.Finish()) {
+                return {std::move(complete), true};
             }
         }
-        if (!summary) {
-            // This prefix belongs to this request only. Never publish a partial segment.
-            summary = builder.TakeCompletedRows();
+        return {builder.TakeCompletedRows(), false};
+    };
+
+    auto [summary, path] =
+        cache.Get(key, eligible, build, [&]() { checkCancellation(ctx); });
+    switch (path) {
+        case Path::Built: {
+            tracer::AddEvent("StructCount: build");
+            static std::atomic_flag first = ATOMIC_FLAG_INIT;
+            if (!first.test_and_set(std::memory_order_relaxed)) {
+                LOG_INFO("StructCount: first build rows={} entries={} bytes={}",
+                         rows,
+                         summary->entries.size(),
+                         summary->Bytes());
+            }
+            break;
         }
-    } else if (summary) {
-        tracer::AddEvent("StructCount: reuse");
-        static std::atomic_flag logged_reuse = ATOMIC_FLAG_INIT;
-        if (!logged_reuse.test_and_set(std::memory_order_relaxed)) {
-            LOG_INFO("StructCount: first reuse");
-        }
+        case Path::Hit:
+            TracePath<Path::Hit>("StructCount: reuse");
+            break;
+        case Path::Joined:
+            TracePath<Path::Joined>("StructCount: joined");
+            break;
+        case Path::Rejected:
+            TracePath<Path::Rejected>("StructCount: rejected");
+            break;
+        case Path::Skip:
+            TracePath<Path::Skip>("StructCount: skip rejected");
+            break;
+        case Path::Pressure:
+            TracePath<Path::Pressure>("StructCount: no budget");
+            break;
+        case Path::Scan:
+            break;
     }
     histogram::Dictionary dict;
     std::vector<int64_t> counts;
@@ -255,6 +333,8 @@ PhyStructCountNode::GetOutput() {
     }
     scan(
         completed,
+        rows,
+        false,
         false,
         [&](std::string_view value) {
             const auto code = dict.Intern(value);

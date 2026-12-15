@@ -76,7 +76,8 @@ struct Rows {
 
     size_t
     Bytes() const {
-        return sizeof(Rows) + key_bytes + entries.capacity() * sizeof(Entry) +
+        return sizeof(Rows) + 1024 + key_bytes +
+               entries.capacity() * sizeof(Entry) +
                ends.capacity() * sizeof(uint32_t);
     }
 
@@ -102,6 +103,9 @@ class Builder {
 
     bool
     Add(std::string_view key) {
+        if (key.size() > kMaxBytes / 4 - dict_.bytes) {
+            return false;
+        }
         const auto code = dict_.Intern(key);
         if (code == positions_.size()) {
             if (code >= kMaxKeys || dict_.bytes > kMaxBytes / 4) {
@@ -155,5 +159,28 @@ class Builder {
     uint64_t elements_ = 0;
     std::vector<uint32_t> positions_;
 };
+
+// Probe short bands across the column so a dense prefix cannot mask a sparse tail.
+// The caller caps each row's sample. Only admission, never query results, uses it.
+template <typename Read>
+bool
+WorthBuilding(int64_t rows, Read&& read) {
+    constexpr int64_t bands = 8;
+    constexpr int64_t width = 16;
+    if (rows <= bands * width) {
+        return true;
+    }
+    Builder sample(bands * width);
+    for (int64_t b = 0; b < bands; ++b) {
+        const auto first = b * (rows - width) / (bands - 1);
+        if (!read(first, first + width, sample)) {
+            return false;
+        }
+    }
+    auto preview = sample.Finish();
+    return preview && preview->entries.size() * static_cast<size_t>(rows) <=
+                          (Builder::kMaxBytes / 2 / sizeof(Rows::Entry)) *
+                              preview->ends.size();
+}
 
 }  // namespace milvus::exec::histogram
