@@ -17,6 +17,7 @@
 #pragma once
 
 #include "plan/PlanNode.h"
+#include "exec/operator/query-agg/FilteredExtremum.h"
 
 namespace milvus::plan {
 
@@ -29,12 +30,14 @@ class StructExtremaNode final : public PlanNode {
                       FieldId key,
                       FieldId value,
                       bool maximum,
-                      int64_t limit)
+                      int64_t limit,
+                      std::optional<exec::ElementRange> range)
         : PlanNode(id),
           key_(key),
           value_(value),
           maximum_(maximum),
           limit_(limit),
+          range_(range),
           output_(std::move(output)),
           inputs_(inputs) {
     }
@@ -63,6 +66,7 @@ class StructExtremaNode final : public PlanNode {
     const FieldId value_;
     const bool maximum_;
     const int64_t limit_;
+    const std::optional<exec::ElementRange> range_;
 
  private:
     const RowTypePtr output_;

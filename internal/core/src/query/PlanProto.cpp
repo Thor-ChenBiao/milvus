@@ -509,7 +509,8 @@ CanRankStructExtrema(const planpb::QueryPlanNode& query,
     auto value = FieldId(op.field_id());
     const auto& first = query.order_by_fields(0);
     const auto& second = query.order_by_fields(1);
-    if (schema->get_primary_field_id() != key ||
+    const auto pk = schema->get_primary_field_id();
+    if (!pk || pk->get() != key.get() ||
         schema->GetFieldType(key) != DataType::INT64 ||
         first.field_id() != value.get() || second.field_id() != key.get() ||
         !second.ascending() || !schema->has_field(value) ||
@@ -527,6 +528,68 @@ CanRankStructExtrema(const planpb::QueryPlanNode& query,
            *parent == query.predicates().element_filter_expr().struct_name() &&
            (field.get_element_type() == DataType::FLOAT ||
             field.get_element_type() == DataType::DOUBLE);
+}
+
+// Only fuse a complete predicate over the very same scalar elements.
+// Retain the normal bitmap path for other children, nulls and compound tests.
+static std::optional<exec::ElementRange>
+ExtremaRange(const expr::TypedExprPtr& predicate, const FieldMeta& field) {
+    auto matches = [&](const expr::ColumnInfo& column) {
+        return column.element_level_ && column.field_id_ == field.get_id() &&
+               column.nested_path_.empty() &&
+               column.element_type_ == field.get_element_type();
+    };
+    auto interval =
+        [&](const planpb::GenericValue& low,
+            const planpb::GenericValue& high,
+            bool include_low,
+            bool include_high) -> std::optional<exec::ElementRange> {
+        if (!low.has_float_val() || !high.has_float_val()) {
+            return std::nullopt;
+        }
+        const double lo = low.float_val(), hi = high.float_val();
+        const double bound = field.get_element_type() == DataType::FLOAT
+                                 ? std::numeric_limits<float>::max()
+                                 : std::numeric_limits<double>::max();
+        if (!(lo >= -bound && hi <= bound && lo <= hi)) {
+            return std::nullopt;
+        }
+        return exec::ElementRange{lo, hi, include_low, include_high};
+    };
+    if (const auto* range =
+            dynamic_cast<const expr::BinaryRangeFilterExpr*>(predicate.get());
+        range && matches(range->column_)) {
+        return interval(range->lower_val_,
+                        range->upper_val_,
+                        range->lower_inclusive_,
+                        range->upper_inclusive_);
+    }
+    const auto* both =
+        dynamic_cast<const expr::LogicalBinaryExpr*>(predicate.get());
+    if (!both || both->op_type_ != expr::LogicalBinaryExpr::OpType::And ||
+        both->inputs().size() != 2) {
+        return std::nullopt;
+    }
+    const auto* lo = dynamic_cast<const expr::UnaryRangeFilterExpr*>(
+        both->inputs()[0].get());
+    const auto* hi = dynamic_cast<const expr::UnaryRangeFilterExpr*>(
+        both->inputs()[1].get());
+    if (!lo || !hi || !matches(lo->column_) || !matches(hi->column_)) {
+        return std::nullopt;
+    }
+    if (lo->op_type_ == planpb::LessThan || lo->op_type_ == planpb::LessEqual) {
+        std::swap(lo, hi);
+    }
+    if ((lo->op_type_ != planpb::GreaterThan &&
+         lo->op_type_ != planpb::GreaterEqual) ||
+        (hi->op_type_ != planpb::LessThan &&
+         hi->op_type_ != planpb::LessEqual)) {
+        return std::nullopt;
+    }
+    return interval(lo->val_,
+                    hi->val_,
+                    lo->op_type_ == planpb::GreaterEqual,
+                    hi->op_type_ == planpb::LessEqual);
 }
 
 // Helper function to build ProjectNode and AggregationNode
@@ -980,8 +1043,15 @@ ProtoParser::RetrievePlanNodeFromProto(
             milvus::plan::GetNextPlanNodeId(), sources);
         sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
 
-        // 3. Build ElementFilterBitsNode if element-level
-        if (is_element_level) {
+        const bool rank_extrema = CanRankStructExtrema(query, schema);
+        const auto range =
+            rank_extrema
+                ? ExtremaRange(
+                      element_expr,
+                      (*schema)[FieldId(query.aggregates(0).field_id())])
+                : std::nullopt;
+        // A fused range scans the values once using the MVCC document mask.
+        if (is_element_level && !range) {
             plannode = std::make_shared<plan::ElementFilterBitsNode>(
                 milvus::plan::GetNextPlanNodeId(),
                 element_expr,
@@ -993,7 +1063,7 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
-        const bool rank_extrema = CanRankStructExtrema(query, schema);
+
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;
@@ -1038,7 +1108,8 @@ ProtoParser::RetrievePlanNodeFromProto(
                     FieldId(query.group_by_field_ids(0)),
                     FieldId(op.field_id()),
                     op.op() == planpb::max,
-                    query.limit());
+                    query.limit(),
+                    range);
                 plan_node->has_order_by_ = true;
             }
             sources = std::vector<milvus::plan::PlanNodePtr>{plannode};

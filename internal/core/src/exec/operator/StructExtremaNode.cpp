@@ -99,7 +99,12 @@ RankElements(QueryContext* ctx,
     auto snap = ctx->get_read_snapshot();
     const auto* seg = ctx->get_segment();
     auto* op = ctx->get_op_context();
-    auto offsets = ctx->get_struct_element_offsets();
+    auto offsets = node.range_ ? ctx->get_struct_element_offsets(node.value_)
+                               : ctx->get_struct_element_offsets();
+    std::optional<FilteredExtremum<T, Maximum>> fused;
+    if (node.range_) {
+        fused.emplace(*node.range_);
+    }
     const auto id = node.value_;
     const auto* col = snap ? snap->GetColumn(id) : nullptr;
     AssertInfo(offsets && (!snap || col),
@@ -128,11 +133,11 @@ RankElements(QueryContext* ctx,
                                            valid,
                                            snap);
         const auto* ids = static_cast<const int64_t*>(keys->Data());
-        // The existing element filter already accounts for MVCC, deletes,
-        // the complete user predicate and element positions. Visit every row.
+
         auto consume = [&](const ArrayView* arrays, ValidityView validity) {
             for (int64_t r = 0; r < n; ++r) {
-                if (validity && !validity[r]) {
+                if ((validity && !validity[r]) ||
+                    (fused && excluded[first + r])) {
                     continue;
                 }
                 auto [begin, end] = offsets->ElementIDRangeOfRow(first + r);
@@ -140,23 +145,42 @@ RankElements(QueryContext* ctx,
                     continue;
                 }
                 const auto& array = arrays[r];
-                AssertInfo(
-                    end <= excluded.size() && end - begin == array.length(),
-                    "inconsistent struct element range");
-                T score = Maximum ? std::numeric_limits<T>::lowest()
-                                  : std::numeric_limits<T>::max();
-                bool found = false;
-                for (auto j = begin; j < end; ++j) {
-                    if (!excluded[j]) {
-                        const auto val = array.get_data_unchecked<T>(j - begin);
+                AssertInfo((fused || end <= excluded.size()) &&
+                               end - begin == array.length(),
+                           "inconsistent struct element range");
+                if (fused) {
+                    auto score = fused->Reduce(array.data(), array.length());
+                    if (score) {
+                        best.Offer(ids[r], *score);
+                    }
+                    continue;
+                }
+                const auto bits = excluded.view(begin, end - begin);
+                auto hit = bits.find_first(false);
+                if (!hit) {
+                    continue;
+                }
+                const T initial = array.get_data_unchecked<T>(*hit);
+                T score =
+                    Maximum
+                        ? std::max(std::numeric_limits<T>::lowest(), initial)
+                        : std::min(std::numeric_limits<T>::max(), initial);
+                if (bits.size() > 64 && bits.count() > bits.size() * 7 / 8) {
+                    while ((hit = bits.find_next(*hit, false))) {
+                        const auto val = array.get_data_unchecked<T>(*hit);
                         score = Maximum ? std::max(score, val)
                                         : std::min(score, val);
-                        found = true;
+                    }
+                } else {
+                    for (size_t j = *hit + 1; j < bits.size(); ++j) {
+                        if (!bits[j]) {
+                            const auto val = array.get_data_unchecked<T>(j);
+                            score = Maximum ? std::max(score, val)
+                                            : std::min(score, val);
+                        }
                     }
                 }
-                if (found) {
-                    best.Offer(ids[r], score);
-                }
+                best.Offer(ids[r], score);
             }
         };
         if (seg->type() == SegmentType::Sealed) {
@@ -186,7 +210,7 @@ PhyStructExtremaNode::GetOutput() {
     }
     finished_ = true;
     auto* ctx = operator_context_->get_exec_context()->get_query_context();
-    if (!ctx->bitset_is_element_level()) {
+    if (!node_->range_ && !ctx->bitset_is_element_level()) {
         // ElementFilterBitsNode emits a document mask for all-empty arrays.
         AssertInfo(ctx->get_active_element_count() == 0,
                    "expected element bitmap");
@@ -194,6 +218,9 @@ PhyStructExtremaNode::GetOutput() {
     }
     auto input = GetColumnVector(input_);
     TargetBitmapView mask(input->GetRawData(), input->size());
+    AssertInfo(!node_->range_ || (!ctx->bitset_is_element_level() &&
+                                  mask.size() == ctx->get_active_count()),
+               "invalid document mask for filtered extrema");
     auto type = (*ctx->get_schema_snapshot())[node_->value_].get_element_type();
     if (type == DataType::FLOAT) {
         return node_->maximum_
