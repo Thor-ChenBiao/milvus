@@ -94,7 +94,10 @@ func TestStringCountsLimitsAndValidation(t *testing.T) {
 
 func TestStringCountsAcrossShards(t *testing.T) {
 	// Force parallel routing even on a single-core test runner.
-	counts := &stringCounts{seed: maphash.MakeSeed(), shards: []map[string]partialCount{{}, {}, {}}}
+	counts := &stringCounts{seed: maphash.MakeSeed(), shards: make([]countShard, 3)}
+	for i := range counts.shards {
+		counts.shards[i].sums = make(map[string]int64)
+	}
 	parts := make([]*AggregationResult, 4)
 	for part := range parts {
 		keys := make([]string, 1002)
@@ -120,6 +123,8 @@ func TestStringCountsAcrossShards(t *testing.T) {
 	}
 	extra := NewAggregationResult(stringCountFields([]string{"new"}, []int64{1}), 1)
 	require.ErrorContains(t, counts.merge([]*AggregationResult{extra}, 1002), "too many groups (1003)")
+	require.Equal(t, int64(1002), counts.groups.Load())
+	require.Len(t, counts.result(parts[0].GetFieldDatas())[0].GetScalars().GetStringData().GetData(), 1002)
 }
 
 func BenchmarkMergeStringCounts(b *testing.B) {
