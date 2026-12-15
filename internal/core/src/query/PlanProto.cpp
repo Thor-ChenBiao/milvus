@@ -532,8 +532,11 @@ CanRankStructExtrema(const planpb::QueryPlanNode& query,
 
 // Only fuse a complete predicate over the very same scalar elements.
 // Retain the normal bitmap path for other children, nulls and compound tests.
-static std::optional<exec::ElementRange>
+static std::optional<plan::ElementRange>
 ExtremaRange(const expr::TypedExprPtr& predicate, const FieldMeta& field) {
+    if (field.is_element_nullable() || field.is_native_list_array()) {
+        return std::nullopt;
+    }
     auto matches = [&](const expr::ColumnInfo& column) {
         return column.element_level_ && column.field_id_ == field.get_id() &&
                column.nested_path_.empty() &&
@@ -543,7 +546,7 @@ ExtremaRange(const expr::TypedExprPtr& predicate, const FieldMeta& field) {
         [&](const planpb::GenericValue& low,
             const planpb::GenericValue& high,
             bool include_low,
-            bool include_high) -> std::optional<exec::ElementRange> {
+            bool include_high) -> std::optional<plan::ElementRange> {
         if (!low.has_float_val() || !high.has_float_val()) {
             return std::nullopt;
         }
@@ -554,7 +557,7 @@ ExtremaRange(const expr::TypedExprPtr& predicate, const FieldMeta& field) {
         if (!(lo >= -bound && hi <= bound && lo <= hi)) {
             return std::nullopt;
         }
-        return exec::ElementRange{lo, hi, include_low, include_high};
+        return plan::ElementRange{lo, hi, include_low, include_high};
     };
     if (const auto* range =
             dynamic_cast<const expr::BinaryRangeFilterExpr*>(predicate.get());

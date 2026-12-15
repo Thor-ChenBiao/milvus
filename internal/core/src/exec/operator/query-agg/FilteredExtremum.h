@@ -23,22 +23,18 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <xsimd/xsimd.hpp>
+
+#include "plan/ElementRange.h"
 
 namespace milvus::exec {
-
-struct ElementRange {
-    double lower;
-    double upper;
-    bool include_lower;
-    bool include_upper;
-};
 
 // A bounded interval guarantees that neither infinity can be an answer.
 // Reject unordered values exactly as the two ordered comparisons would.
 template <typename T, bool Maximum>
 class FilteredExtremum {
  public:
-    explicit FilteredExtremum(const ElementRange& range)
+    explicit FilteredExtremum(const plan::ElementRange& range)
         : lower_(static_cast<T>(range.lower)),
           upper_(static_cast<T>(range.upper)) {
         if (!range.include_lower) {
@@ -51,39 +47,37 @@ class FilteredExtremum {
 
     std::optional<T>
     Reduce(const void* data, size_t count) const {
-        // Independent accumulators let the compiler vectorize comparisons
-        // without reassociating floating-point arithmetic.
-        constexpr size_t width = 32 / sizeof(T);
-        std::array<T, width> lanes;
-        lanes.fill(empty);
+        if (lower_ > upper_) {
+            return std::nullopt;
+        }
+        using Batch = xsimd::batch<T>;
+        constexpr size_t width = Batch::size;
+        const Batch lower(lower_), upper(upper_);
         const auto* bytes = static_cast<const unsigned char*>(data);
+        Batch lanes(empty);
         size_t i = 0;
         for (; count - i >= width; i += width) {
+            // Array payloads need not be naturally aligned.
             std::array<T, width> values;
             std::memcpy(values.data(), bytes + i * sizeof(T), sizeof(values));
-            for (size_t j = 0; j < width; ++j) {
-                lanes[j] = Update(lanes[j], values[j]);
-            }
+            const auto x = Batch::load_unaligned(values.data());
+            const auto inside = (x >= lower) & (x <= upper);
+            const auto candidate = xsimd::select(inside, x, Batch(empty));
+            lanes = Maximum ? xsimd::max(lanes, candidate)
+                            : xsimd::min(lanes, candidate);
         }
-        T best = empty;
-        for (auto lane : lanes) {
-            best = Maximum ? std::max(best, lane) : std::min(best, lane);
-        }
+        T best = Maximum ? xsimd::reduce_max(lanes) : xsimd::reduce_min(lanes);
         for (; i < count; ++i) {
             T x;
             std::memcpy(&x, bytes + i * sizeof(T), sizeof(T));
-            best = Update(best, x);
+            if (x >= lower_ && x <= upper_) {
+                best = Maximum ? std::max(best, x) : std::min(best, x);
+            }
         }
         return best == empty ? std::nullopt : std::optional<T>(best);
     }
 
  private:
-    T
-    Update(T best, T x) const {
-        const T candidate = x >= lower_ ? x : empty;
-        const T bounded = x <= upper_ ? candidate : empty;
-        return Maximum ? std::max(best, bounded) : std::min(best, bounded);
-    }
     static constexpr T infinity = std::numeric_limits<T>::infinity();
     static constexpr T empty = Maximum ? -infinity : infinity;
     T lower_;

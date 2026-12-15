@@ -29,6 +29,7 @@
 #include "common/StructElementOffsets.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
+#include "exec/operator/query-agg/FilteredExtremum.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
