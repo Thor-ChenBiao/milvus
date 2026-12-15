@@ -1,0 +1,142 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace milvus::exec::histogram {
+
+// The views in the lookup table point to owned keys, never to a pinned chunk.
+class Dictionary {
+ public:
+    uint32_t
+    Intern(std::string_view value) {
+        if (!keys.empty() && value == keys[last_]) {
+            return last_;
+        }
+        auto it = codes_.find(value);
+        if (it != codes_.end()) {
+            return last_ = it->second;
+        }
+        last_ = static_cast<uint32_t>(keys.size());
+        keys.emplace_back(value);
+        codes_.emplace(keys.back(), last_);
+        bytes += sizeof(std::string) + keys.back().capacity() + 1;
+        return last_;
+    }
+
+    std::deque<std::string> keys;
+    size_t bytes = 0;
+
+ private:
+    uint32_t last_ = 0;
+    std::unordered_map<std::string_view, uint32_t> codes_;
+};
+
+// A row's range contains one (code, multiplicity) pair per distinct key.
+// Never cache the calling query's MVCC or predicate bitmap.
+struct Rows {
+    struct Entry {
+        uint32_t code;
+        uint32_t count;
+    };
+    std::deque<std::string> keys;
+    std::vector<Entry> entries;
+    std::vector<uint32_t> ends;
+    size_t key_bytes = 0;
+
+    size_t
+    Bytes() const {
+        return sizeof(Rows) + key_bytes + entries.capacity() * sizeof(Entry) +
+               ends.capacity() * sizeof(uint32_t);
+    }
+
+    void
+    AddRow(size_t row, std::vector<int64_t>& counts) const {
+        for (auto i = row == 0 ? 0U : ends[row - 1]; i < ends[row]; ++i) {
+            const auto& e = entries[i];
+            counts[e.code] += e.count;
+        }
+    }
+};
+
+// Abandon construction on high cardinality or weak compression. A caller can
+// always restart using a direct scan of just the selected rows.
+class Builder {
+ public:
+    static constexpr size_t kMaxBytes = 8U << 20;
+    static constexpr size_t kMaxKeys = 4096;
+
+    explicit Builder(size_t rows) {
+        data_.ends.reserve(rows);
+    }
+
+    bool
+    Add(std::string_view key) {
+        const auto code = dict_.Intern(key);
+        if (code == positions_.size()) {
+            if (code >= kMaxKeys || dict_.bytes > kMaxBytes / 4) {
+                return false;
+            }
+            positions_.push_back(0);
+        }
+        auto& index = positions_[code];
+        if (index < begin_ || index >= data_.entries.size() ||
+            data_.entries[index].code != code) {
+            if (data_.entries.size() >= (kMaxBytes / 2) / sizeof(Rows::Entry)) {
+                return false;
+            }
+            index = static_cast<uint32_t>(data_.entries.size());
+            data_.entries.push_back({code, 0});
+        }
+        ++data_.entries[index].count;
+        ++elements_;
+        return true;
+    }
+
+    bool
+    EndRow() {
+        begin_ = static_cast<uint32_t>(data_.entries.size());
+        data_.ends.push_back(begin_);
+        return elements_ < 8192 || 4ULL * begin_ <= elements_;
+    }
+
+    std::shared_ptr<const Rows>
+    Finish() {
+        if (elements_ == 0 || 4ULL * data_.entries.size() > elements_) {
+            return nullptr;
+        }
+        data_.key_bytes = dict_.bytes;
+        data_.keys.swap(dict_.keys);
+        return std::make_shared<const Rows>(std::move(data_));
+    }
+
+ private:
+    Rows data_;
+    Dictionary dict_;
+    uint32_t begin_ = 0;
+    uint64_t elements_ = 0;
+    std::vector<uint32_t> positions_;
+};
+
+}  // namespace milvus::exec::histogram
