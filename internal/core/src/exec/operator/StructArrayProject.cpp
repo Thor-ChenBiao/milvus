@@ -45,7 +45,8 @@ AppendElements(const Rows& row,
             return row.size();
         }
     }();
-    AssertInfo(run.start + run.count <= length,
+    AssertInfo(static_cast<size_t>(run.start) + run.count <=
+                   static_cast<size_t>(length),
                "inconsistent sibling array length");
     auto append = [&]<typename T>() {
         for (int32_t j = run.start; j < run.start + run.count; ++j, ++dst) {
@@ -113,6 +114,9 @@ VisitArrays(QueryContext* ctx,
             options.offsets = OffsetView::From(parents.data(), parents.size());
             options.target_type = target;
             auto take = col->Take(op, options);
+            AssertInfo(
+                take && take->Size() == static_cast<int64_t>(runs.size()),
+                "incomplete StructArray projection");
             const auto items = take->Access<T>();
             for (size_t i = 0; i < runs.size(); ++i) {
                 const auto item = items[i];
@@ -226,8 +230,9 @@ ReduceRuns(QueryContext* ctx,
     scores.reserve(runs.size());
     auto reduce = [&](const auto& row, const ElementRun& run) {
         if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ArrayView>) {
-            AssertInfo(run.start + run.count <= row.length(),
-                       "invalid extrema element run");
+            AssertInfo(
+                static_cast<int64_t>(run.start) + run.count <= row.length(),
+                "invalid extrema element run");
             auto score = op.Reduce(
                 static_cast<const char*>(row.data()) + run.start * sizeof(T),
                 run.count);
@@ -267,7 +272,9 @@ PhyProjectNode::ProjectFilteredExtrema(const TargetBitmapView& mask) {
     const auto& key = (*schema)[fields_to_project_.front()];
     const auto& field = (*schema)[*element_field_];
     auto offsets = query_context_->get_struct_element_offsets(*element_field_);
-    AssertInfo(offsets, "missing StructArray offsets for filtered extrema");
+    AssertInfo(
+        offsets && rows <= offsets->GetRowCount(),
+        "missing or incomplete StructArray offsets for filtered extrema");
     std::vector<ElementRun> runs;
     // A batch without matching values does not imply end of input.
     while (!is_finished_) {
@@ -310,6 +317,11 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
         parent && (!filtered || query_context_->get_struct_name() == *parent),
         "aggregate and filter must use the same StructArray");
     const auto rows = query_context_->get_active_count();
+    const auto bits =
+        filtered ? query_context_->get_active_element_count() : rows;
+    AssertInfo(rows >= 0 && rows <= offsets->GetRowCount() && bits >= 0 &&
+                   mask.size() == static_cast<size_t>(bits),
+               "invalid selection for StructArray projection");
     std::vector<ElementRun> runs;
     const auto count =
         cursor_.Next(*offsets, mask, filtered, rows, kBatchElements, runs, [&] {
