@@ -702,7 +702,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	if err != nil {
 		return err
 	}
-	if t.structAggregation && len(groupByFieldsIDs) > 0 && len(t.queryParams.orderByFields) > 0 {
+	// Rank COUNT(*) on complete merged counts, including ordinary scalar groups.
+	rankCounts := t.hasCountStar() && ordersByCountStar(t.queryParams.orderByFields)
+	if (t.structAggregation || rankCounts) && len(groupByFieldsIDs) > 0 && len(t.queryParams.orderByFields) > 0 {
 		t.structOrder, err = planStructGroupOrder(t.schema.CollectionSchema, t.plan.GetQuery(),
 			originalOuputFields, t.queryParams.groupByFields, t.queryParams.orderByFields, t.userAggregates)
 		if err != nil {
@@ -766,6 +768,16 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		mlog.Int64s("OutputFieldsID", t.OutputFieldsId),
 		mlog.String("requestType", t.getQueryLabel()))
 	return nil
+}
+
+func ordersByCountStar(specs []string) bool {
+	for _, spec := range specs {
+		name, _, _ := strings.Cut(spec, ":")
+		if strings.EqualFold(strings.TrimSpace(name), "count(*)") {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *QueryTask) hasCountStar() bool {

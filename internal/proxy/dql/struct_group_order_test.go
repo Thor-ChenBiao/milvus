@@ -117,3 +117,30 @@ func TestSegmentExtremumOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestScalarGroupOrderByCount(t *testing.T) {
+	require.True(t, ordersByCountStar([]string{"count(*):desc", "category:asc"}))
+	require.False(t, ordersByCountStar([]string{"category:desc", "count(value):asc"}))
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{Name: "category", FieldID: 101, DataType: schemapb.DataType_VarChar},
+	}}
+	aggs, err := agg.NewAggregate("count", 0, "count(*)", schemapb.DataType_None)
+	require.NoError(t, err)
+	q := &planpb.QueryPlanNode{GroupByFieldIds: []int64{101}, Aggregates: agg.AggregatesToPB(aggs)}
+	order, err := planStructGroupOrder(schema, q, []string{"count(*)", "category"}, []string{"category"}, []string{"count(*):desc"}, aggs)
+	require.NoError(t, err)
+	require.Empty(t, order.extremaOrder(schema, q))
+	partial := func(first string) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+			{Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{first, "winner"}}}}}},
+			{Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{8, 6}}}}}},
+		}}
+	}
+	for i, key := range []string{"winner", "a", "b"} {
+		p := buildOrderedStructPipeline(schema, 1, int64(i), q.GroupByFieldIds, q.Aggregates, order)
+		r, err := p.Execute(t.Context(), []*internalpb.RetrieveResults{partial("b"), partial("a")})
+		require.NoError(t, err)
+		require.Equal(t, []string{key}, r.GetFieldsData()[1].GetScalars().GetStringData().GetData())
+		require.Equal(t, []int64{12, 8, 8}[i], r.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+	}
+}

@@ -13,6 +13,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func groupLimitError(groups, limit int64) error {
+	return merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
+		"Add filters or increase common.groupBy.maxGroups (current: %d)", groups, limit)
+}
+
 type GroupAggReducer struct {
 	groupByFieldIds []int64
 	aggregates      []*planpb.Aggregate
@@ -318,6 +323,19 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 		return results[0], nil
 	}
 
+	if reducer.useStringCounts(results[0].GetFieldDatas()) {
+		var counts stringCounts
+		var retrieved int64
+		maxGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()
+		for _, result := range results {
+			if err := counts.merge(result.GetFieldDatas(), maxGroups); err != nil {
+				return nil, err
+			}
+			retrieved += result.GetAllRetrieveCount()
+		}
+		return NewAggregationResult(counts.result(results[0].GetFieldDatas()), retrieved), nil
+	}
+
 	// 0. set up aggregates
 	aggs := make([]AggregateBase, len(reducer.aggregates))
 	for idx, aggPb := range reducer.aggregates {
@@ -471,9 +489,7 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 				}
 			}
 			if totalGroupCount > maxGroupByGroups {
-				return nil, merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
-					"Add filters or increase common.groupBy.maxGroups (current: %d)",
-					totalGroupCount, maxGroupByGroups)
+				return nil, groupLimitError(totalGroupCount, maxGroupByGroups)
 			}
 			// Don't guarantee specific groups to be returned before milvus support order by
 		}
