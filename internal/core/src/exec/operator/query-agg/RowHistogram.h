@@ -16,7 +16,6 @@
 
 #pragma once
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <limits>
 #include <deque>
@@ -34,8 +33,7 @@ class Dictionary {
     uint32_t
     Intern(std::string_view value) {
         // Consecutive rows may use different labels, but most rows repeat a few.
-        auto& hit =
-            recent_[std::hash<std::string_view>{}(value) % recent_.size()];
+        auto& hit = recent_[std::hash<std::string_view>{}(value) % kSlots];
         if (hit.key.data() && hit.key == value) {
             return hit.code;
         }
@@ -58,7 +56,8 @@ class Dictionary {
         std::string_view key;
         uint32_t code;
     };
-    std::array<Lookup, 256> recent_{};
+    static constexpr size_t kSlots = 2048;
+    std::unique_ptr<Lookup[]> recent_ = std::make_unique<Lookup[]>(kSlots);
     std::unordered_map<std::string_view, uint32_t> codes_;
 };
 

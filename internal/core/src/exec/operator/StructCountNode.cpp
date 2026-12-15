@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 
 #include "cachinglayer/Manager.h"
 #include "common/Array.h"
@@ -180,25 +181,47 @@ PhyStructCountNode::GetOutput() {
                                   std::make_shared<HistogramMemory>());
     histogram::Cache::Key key{
         column, offsets, field_.get(), static_cast<size_t>(rows)};
-    auto scan = [&](int64_t first,
-                    int64_t last,
-                    bool build,
-                    bool sample,
-                    auto&& add,
-                    auto&& end_row) {
+    auto scan = [&]<bool visible_only>(
+                    int64_t first, int64_t last, auto&& visit) {
         auto* op = ctx->get_op_context();
+        const auto valid = [&](int64_t row, const ArrayView& values) {
+            if (!offsets->IsRowValid(row)) {
+                return visit(nullptr);
+            }
+            const auto [start, end] = offsets->ElementIDRangeOfRow(row);
+            AssertInfo(end - start == values.length(), "invalid label count");
+            return visit(&values);
+        };
         while (first < last) {
             checkCancellation(ctx);
             auto [chunk, pos] = snap->get_chunk_by_offset(field_, first, op);
             const int64_t size = snap->chunk_size(field_, chunk, op);
             const auto n = std::min<int64_t>({2048, last - first, size - pos});
             AssertInfo(pos >= 0 && n > 0, "invalid array chunk position");
-            if (!build) {
-                int64_t j = 0;
-                while (j < n && excluded[first + j]) {
-                    ++j;
-                }
-                if (j == n) {
+            if constexpr (visible_only) {
+                // Sparse scans should not construct views for thousands of excluded rows.
+                if (selected * 4 <= rows &&
+                    pos + n <= std::numeric_limits<int32_t>::max()) {
+                    FixedVector<int32_t> hits;
+                    hits.reserve(n);
+                    for (int64_t j = 0; j < n; ++j) {
+                        if (!excluded[first + j]) {
+                            hits.push_back(static_cast<int32_t>(pos + j));
+                        }
+                    }
+                    if (!hits.empty()) {
+                        auto pin = column->ArrayViewsByOffsets(op, chunk, hits);
+                        const auto& [arrays, validity] = pin.get();
+                        AssertInfo(arrays.size() == hits.size() &&
+                                       validity.size() == hits.size(),
+                                   "short array gather");
+                        for (size_t j = 0; j < hits.size(); ++j) {
+                            if (validity[j] &&
+                                !valid(first + hits[j] - pos, arrays[j])) {
+                                return false;
+                            }
+                        }
+                    }
                     first += n;
                     continue;
                 }
@@ -209,24 +232,13 @@ PhyStructCountNode::GetOutput() {
                        "short array chunk");
             for (int64_t j = 0; j < n; ++j) {
                 auto row = first + j;
-                if (!build && excluded[row]) {
-                    continue;
-                }
-                if (offsets->IsRowValid(row) && (!validity || validity[j])) {
-                    const auto& values = arrays[j];
-                    const auto [start, end] = offsets->ElementIDRangeOfRow(row);
-                    AssertInfo(end - start == values.length(),
-                               "invalid label count");
-                    const int32_t stride =
-                        sample ? 1 + std::max(0, values.length() - 1) / 256 : 1;
-                    for (int64_t k = 0; k < end - start; k += stride) {
-                        if (!add(values.get_data_unchecked<std::string_view>(
-                                k))) {
-                            return false;
-                        }
+                if constexpr (visible_only) {
+                    if (excluded[row]) {
+                        continue;
                     }
                 }
-                if (!end_row()) {
+                if (!(validity && !validity[j] ? visit(nullptr)
+                                               : valid(row, arrays[j]))) {
                     return false;
                 }
             }
@@ -235,21 +247,30 @@ PhyStructCountNode::GetOutput() {
         return true;
     };
 
-    const bool eligible = selected * 4 >= rows && rows <= 524288 &&
-                          offsets->GetTotalElementCount() >= 16 * rows;
+    const bool candidate =
+        rows <= 524288 && offsets->GetTotalElementCount() >= 16 * rows;
     using Path = histogram::Cache::Path;
     auto build = [&]() -> histogram::Cache::Build {
         auto collect = [&](int64_t first,
                            int64_t last,
                            histogram::Builder& builder,
                            bool sample) {
-            return scan(
-                first,
-                last,
-                true,
-                sample,
-                [&](std::string_view value) { return builder.Add(value); },
-                [&]() { return builder.EndRow(); });
+            return scan.template
+            operator()<false>(first, last, [&](const ArrayView* values) {
+                if (values) {
+                    const int32_t stride =
+                        sample ? 1 + std::max(0, values->length() - 1) / 256
+                               : 1;
+                    for (int64_t k = 0; k < values->length(); k += stride) {
+                        if (!builder.Add(
+                                values->get_data_unchecked<std::string_view>(
+                                    k))) {
+                            return false;
+                        }
+                    }
+                }
+                return builder.EndRow();
+            });
         };
         if (!histogram::WorthBuilding(
                 rows,
@@ -267,8 +288,12 @@ PhyStructCountNode::GetOutput() {
         return {builder.TakeCompletedRows(), false};
     };
 
-    auto [summary, path] =
-        cache.Get(key, eligible, build, [&]() { checkCancellation(ctx); });
+    auto [summary, path] = candidate
+                               ? cache.Get(key,
+                                           selected * 4 >= rows,
+                                           build,
+                                           [&]() { checkCancellation(ctx); })
+                               : histogram::Cache::Result{nullptr, Path::Scan};
     switch (path) {
         case Path::Built: {
             tracer::AddEvent("StructCount: build");
@@ -299,12 +324,11 @@ PhyStructCountNode::GetOutput() {
         case Path::Scan:
             break;
     }
-    histogram::Dictionary dict;
-    std::vector<int64_t> counts;
+    std::vector<int64_t> partial;
     int64_t completed = 0;
     if (summary) {
         completed = static_cast<int64_t>(summary->ends.size());
-        std::vector<int64_t> partial(summary->keys.size());
+        partial.resize(summary->keys.size());
         for (int64_t i = 0; i < completed; ++i) {
             if (i % 2048 == 0) {
                 checkCancellation(ctx);
@@ -316,6 +340,10 @@ PhyStructCountNode::GetOutput() {
         if (completed == rows) {
             return FinishCounts(summary->keys, partial, limit);
         }
+    }
+    histogram::Dictionary dict;
+    std::vector<int64_t> counts;
+    if (summary) {
         for (size_t i = 0; i < partial.size(); ++i) {
             if (partial[i]) {
                 dict.Intern(summary->keys[i]);
@@ -331,21 +359,21 @@ PhyStructCountNode::GetOutput() {
     if (!logged_scan.test_and_set(std::memory_order_relaxed)) {
         LOG_INFO("StructCount: first scan");
     }
-    scan(
-        completed,
-        rows,
-        false,
-        false,
-        [&](std::string_view value) {
-            const auto code = dict.Intern(value);
-            if (code == counts.size()) {
-                CheckGroupCount(static_cast<int64_t>(code) + 1, limit);
-                counts.push_back(0);
+    scan.template operator()<true>(
+        completed, rows, [&](const ArrayView* values) {
+            if (values) {
+                for (int32_t i = 0; i < values->length(); ++i) {
+                    const auto code = dict.Intern(
+                        values->get_data_unchecked<std::string_view>(i));
+                    if (code == counts.size()) {
+                        CheckGroupCount(static_cast<int64_t>(code) + 1, limit);
+                        counts.push_back(0);
+                    }
+                    ++counts[code];
+                }
             }
-            ++counts[code];
             return true;
-        },
-        []() { return true; });
+        });
     return FinishCounts(dict.keys, counts, limit);
 }
 }  // namespace
