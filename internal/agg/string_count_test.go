@@ -2,6 +2,7 @@ package agg
 
 import (
 	"fmt"
+	"hash/maphash"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,24 +69,57 @@ func TestStringCountsMerge(t *testing.T) {
 
 func TestStringCountsLimitsAndValidation(t *testing.T) {
 	var counts stringCounts
-	require.NoError(t, counts.merge(stringCountFields([]string{"a", "b"}, []int64{1, 2}), 2))
-	require.NoError(t, counts.merge(stringCountFields([]string{"b"}, []int64{3}), 2))
+	merge := func(fields []*schemapb.FieldData, limit int64) error {
+		return counts.merge([]*AggregationResult{NewAggregationResult(fields, 0)}, limit)
+	}
+	require.NoError(t, merge(stringCountFields([]string{"a", "b"}, []int64{1, 2}), 2))
+	require.NoError(t, merge(stringCountFields([]string{"b"}, []int64{3}), 2))
 	extra := stringCountFields([]string{"a"}, []int64{1})
 	typeutil.SetFieldDataValidData(extra[0], []bool{false})
-	require.ErrorContains(t, counts.merge(extra, 2), "too many groups (3)")
+	require.ErrorContains(t, merge(extra, 2), "too many groups (3)")
 	for _, fields := range [][]*schemapb.FieldData{
 		nil,
 		stringCountFields([]string{"bad"}, nil),
 		{nil, nil},
 	} {
-		require.Error(t, counts.merge(fields, 2))
+		require.Error(t, merge(fields, 2))
 	}
 	for i := range 2 {
 		bad := stringCountFields([]string{"a", "b"}, []int64{1, 2})
 		typeutil.SetFieldDataValidData(bad[i], []bool{true})
-		require.Error(t, counts.merge(bad, 2))
+		require.Error(t, merge(bad, 2))
 	}
 	require.False(t, makeGroupAggReducer().useStringCounts(extra))
+}
+
+func TestStringCountsAcrossShards(t *testing.T) {
+	// Force parallel routing even on a single-core test runner.
+	counts := &stringCounts{seed: maphash.MakeSeed(), shards: []map[string]partialCount{{}, {}, {}}}
+	parts := make([]*AggregationResult, 4)
+	for part := range parts {
+		keys := make([]string, 1002)
+		values := make([]int64, len(keys))
+		valid := make([]bool, len(keys))
+		for i := range keys {
+			keys[i] = fmt.Sprintf("key%d", (i+part)%1000)
+			values[i] = int64(part + 1)
+			valid[i] = true
+		}
+		keys[1000] = ""
+		valid[1001] = false
+		fields := stringCountFields(keys, values)
+		typeutil.SetFieldDataValidData(fields[0], valid)
+		parts[part] = NewAggregationResult(fields, 1002)
+	}
+	require.NoError(t, counts.merge(parts[:2], 1002))
+	require.NoError(t, counts.merge(parts[2:], 1002))
+	fields := counts.result(parts[0].GetFieldDatas())
+	require.Len(t, fields[0].GetScalars().GetStringData().GetData(), 1002)
+	for _, v := range fields[1].GetScalars().GetLongData().GetData() {
+		require.Equal(t, int64(10), v)
+	}
+	extra := NewAggregationResult(stringCountFields([]string{"new"}, []int64{1}), 1)
+	require.ErrorContains(t, counts.merge([]*AggregationResult{extra}, 1002), "too many groups (1003)")
 }
 
 func BenchmarkMergeStringCounts(b *testing.B) {

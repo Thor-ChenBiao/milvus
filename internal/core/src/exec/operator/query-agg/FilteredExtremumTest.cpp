@@ -17,6 +17,7 @@
 #include "exec/operator/query-agg/FilteredExtremum.h"
 
 #include <gtest/gtest.h>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -77,6 +78,32 @@ TEST(FilteredExtremum, MatchesOrderedFloatComparisons) {
 TEST(FilteredExtremum, MatchesOrderedDoubleComparisons) {
     CheckFilteredExtrema<double, true>();
     CheckFilteredExtrema<double, false>();
+}
+
+TEST(FilteredExtremum, UnalignedRangeAndPartialBatch) {
+    // The first run has no match. A later run contains the only answers.
+    std::vector<float> values(67, -1);
+    values[56] = 0.25f;
+    values[66] = 0.5f;
+    std::vector<unsigned char> bytes(1 + values.size() * sizeof(float));
+    std::memcpy(bytes.data() + 1, values.data(), bytes.size() - 1);
+    const auto* data = bytes.data() + 1;
+    FilteredExtremum<float, true> maximum({0, 1, false, false});
+    FilteredExtremum<float, false> minimum({0, 1, false, false});
+    EXPECT_FALSE(maximum.Reduce(data, 32));
+    EXPECT_EQ(maximum.Reduce(data + 32 * sizeof(float), 35), 0.5f);
+    EXPECT_EQ(minimum.Reduce(data, values.size()), 0.25f);
+    EXPECT_FALSE(maximum.Reduce(nullptr, 0));
+}
+
+TEST(FilteredExtremum, OpenIntervalBetweenAdjacentValues) {
+    const double low = 1.0;
+    const double high = std::nextafter(low, 2.0);
+    const double data[] = {low, high, low, high};
+    FilteredExtremum<double, true> exclude_both({low, high, false, false});
+    FilteredExtremum<double, true> include_high({low, high, false, true});
+    EXPECT_FALSE(exclude_both.Reduce(data, 4));
+    EXPECT_EQ(include_high.Reduce(data, 4), high);
 }
 
 }  // namespace

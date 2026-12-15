@@ -327,10 +327,10 @@ func (reducer *GroupAggReducer) Reduce(ctx context.Context, results []*Aggregati
 		var counts stringCounts
 		var retrieved int64
 		maxGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()
+		if err := counts.merge(results, maxGroups); err != nil {
+			return nil, err
+		}
 		for _, result := range results {
-			if err := counts.merge(result.GetFieldDatas(), maxGroups); err != nil {
-				return nil, err
-			}
 			retrieved += result.GetAllRetrieveCount()
 		}
 		return NewAggregationResult(counts.result(results[0].GetFieldDatas()), retrieved), nil
