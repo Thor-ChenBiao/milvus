@@ -15,10 +15,13 @@
 // limitations under the License.
 
 #pragma once
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -89,10 +92,57 @@ struct Rows {
     }
 };
 
+template <typename Mask, typename Check>
+std::vector<int64_t>
+SumRows(const Rows& rows, const Mask& excluded, Check&& check) {
+    std::vector<int64_t> totals(rows.keys.size());
+    for (size_t i = 0; i < rows.ends.size(); ++i) {
+        if (i % 2048 == 0) {
+            check();
+        }
+        if (!excluded[i]) {
+            rows.AddRow(i, totals);
+        }
+    }
+    return totals;
+}
+
+struct Counts {
+    Dictionary dict;
+    std::vector<int64_t> values;
+
+    bool
+    Add(std::string_view key, int64_t count = 1) {
+        auto code = dict.Intern(key);
+        if (code == values.size()) {
+            values.push_back(count);
+            return true;
+        }
+        values[code] += count;
+        return false;
+    }
+
+    void
+    Merge(const std::deque<std::string>& keys,
+          const std::vector<int64_t>& partial) {
+        for (size_t i = 0; i < partial.size(); ++i) {
+            if (partial[i]) {
+                Add(keys[i], partial[i]);
+            }
+        }
+    }
+};
+
 // On rejection, only completed rows can be used to resume a direct scan.
 class Builder {
  public:
+    // Half of the estimate is available to entries. Split the remainder
+    // between row boundaries and owned strings.
     static constexpr size_t kMaxBytes = 8U << 20;
+    static constexpr size_t kKeyBytes = kMaxBytes / 4;
+    static constexpr int64_t kMaxRows = kMaxBytes / 4 / sizeof(uint32_t);
+    static constexpr size_t kMaxEntries = kMaxBytes / 2 / sizeof(Rows::Entry);
+    static constexpr size_t kMinCompression = 4;
     static constexpr size_t kMaxKeys = 4096;
     static_assert(kMaxKeys <= std::numeric_limits<uint16_t>::max());
 
@@ -102,12 +152,12 @@ class Builder {
 
     bool
     Add(std::string_view key) {
-        if (key.size() > kMaxBytes / 4 - dict_.bytes) {
+        if (key.size() > kKeyBytes - dict_.bytes) {
             return false;
         }
         const auto code = dict_.Intern(key);
         if (code == positions_.size()) {
-            if (code >= kMaxKeys || dict_.bytes > kMaxBytes / 4) {
+            if (code >= kMaxKeys || dict_.bytes > kKeyBytes) {
                 return false;
             }
             positions_.push_back(0);
@@ -117,7 +167,7 @@ class Builder {
             data_.entries[index].code != code ||
             data_.entries[index].count ==
                 std::numeric_limits<uint16_t>::max()) {
-            if (data_.entries.size() >= (kMaxBytes / 2) / sizeof(Rows::Entry)) {
+            if (data_.entries.size() >= kMaxEntries) {
                 return false;
             }
             index = static_cast<uint32_t>(data_.entries.size());
@@ -132,12 +182,13 @@ class Builder {
     EndRow() {
         begin_ = static_cast<uint32_t>(data_.entries.size());
         data_.ends.push_back(begin_);
-        return elements_ < 8192 || 4ULL * begin_ <= elements_;
+        return elements_ < 8192 || kMinCompression * begin_ <= elements_;
     }
 
     std::shared_ptr<const Rows>
     Finish() {
-        if (elements_ == 0 || 4ULL * data_.entries.size() > elements_) {
+        if (elements_ == 0 ||
+            kMinCompression * data_.entries.size() > elements_) {
             return nullptr;
         }
         return TakeCompletedRows();
@@ -159,6 +210,11 @@ class Builder {
     std::vector<uint32_t> positions_;
 };
 
+inline int64_t
+SampleStride(int64_t length) {
+    return 1 + std::max<int64_t>(0, length - 1) / 256;
+}
+
 // Probe short bands across the column so a dense prefix cannot mask a sparse tail.
 // The caller caps each row's sample. Only admission, never query results, uses it.
 template <typename Read>
@@ -166,10 +222,13 @@ bool
 WorthBuilding(int64_t rows, Read&& read) {
     constexpr int64_t bands = 8;
     constexpr int64_t width = 16;
-    if (rows <= bands * width) {
-        return true;
+    if (rows <= 0 || rows > Builder::kMaxRows) {
+        return false;
     }
     Builder sample(bands * width);
+    if (rows <= bands * width) {
+        return read(0, rows, sample) && sample.Finish() != nullptr;
+    }
     for (int64_t b = 0; b < bands; ++b) {
         const auto first = b * (rows - width) / (bands - 1);
         if (!read(first, first + width, sample)) {
@@ -178,8 +237,7 @@ WorthBuilding(int64_t rows, Read&& read) {
     }
     auto preview = sample.Finish();
     return preview && preview->entries.size() * static_cast<size_t>(rows) <=
-                          (Builder::kMaxBytes / 2 / sizeof(Rows::Entry)) *
-                              preview->ends.size();
+                          Builder::kMaxEntries * preview->ends.size();
 }
 
 }  // namespace milvus::exec::histogram

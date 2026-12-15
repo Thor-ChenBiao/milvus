@@ -14,11 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
 #include <future>
+#include <gtest/gtest.h>
 #include <map>
 #include <random>
-#include <thread>
+#include <stdexcept>
+
 #include "exec/operator/query-agg/RowHistogramCache.h"
 
 namespace milvus::exec::histogram {
@@ -67,15 +70,16 @@ TEST(RowHistogram, CompareWithUncompressedCounts) {
     ASSERT_TRUE(h);
     for (int filter = 0; filter < 25; ++filter) {
         std::map<std::string, int64_t> reference, actual;
-        std::vector<int64_t> counts(h->keys.size());
+        std::vector<bool> excluded(input.size(), true);
         for (size_t row = 0; row < input.size(); ++row) {
             if (rng() % 25 < static_cast<unsigned>(filter)) {
                 for (const auto& v : input[row]) {
                     ++reference[v];
                 }
-                h->AddRow(row, counts);
+                excluded[row] = false;
             }
         }
+        auto counts = SumRows(*h, excluded, [] {});
         for (size_t i = 0; i < counts.size(); ++i) {
             if (counts[i]) {
                 actual[h->keys[i]] = counts[i];
@@ -171,6 +175,9 @@ TEST(RowHistogram, SamplesMultipleRegions) {
         });
     };
     EXPECT_TRUE(probe(false, 5, 180000));
+    EXPECT_TRUE(probe(false, 5, 16));
+    EXPECT_FALSE(probe(false, 256, 16));
+    EXPECT_FALSE(probe(false, 5, 0));
     EXPECT_FALSE(probe(false, 256, 8192));
     EXPECT_FALSE(probe(true, 5, 8192));
     EXPECT_FALSE(probe(false, 48, 180000));
@@ -206,6 +213,11 @@ struct TestMemory final : Memory {
 
 using Path = Cache::Path;
 
+bool
+Admit() {
+    return true;
+}
+
 Cache::Build
 BuildRows() {
     Builder b(2);
@@ -216,6 +228,103 @@ BuildRows() {
         b.EndRow();
     }
     return {b.Finish(), true};
+}
+
+TEST(RowHistogram, FailedProbePreservesResidentEntryUnderPressure) {
+    auto memory = std::make_shared<TestMemory>();
+    // There is only enough space for a single build. Even one additional
+    // reservation would evict the first value.
+    Cache cache(Cache::kReservation, memory);
+    auto owner = std::make_shared<int>(1);
+    Cache::Key resident{owner, owner, 1, 2};
+    Cache::Key distinct{owner, owner, 2, 8192};
+    auto check = [] {};
+    ASSERT_EQ(cache.Get(resident, true, Admit, BuildRows, check).path,
+              Path::Built);
+    const auto bytes = memory->loaded.load();
+    ASSERT_GT(bytes, 0);
+
+    int probes = 0;
+    auto probe = [&] {
+        ++probes;
+        return WorthBuilding(
+            distinct.rows, [](int64_t first, int64_t end, Builder& b) {
+                for (auto row = first; row < end; ++row) {
+                    for (int i = 0; i < 400; i += SampleStride(400)) {
+                        if (!b.Add(std::to_string((row + i) % 400))) {
+                            return false;
+                        }
+                    }
+                    if (!b.EndRow()) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+    };
+    EXPECT_EQ(cache.Get(distinct, true, probe, BuildRows, check).path,
+              Path::Rejected);
+    EXPECT_EQ(cache.Get(distinct, true, probe, BuildRows, check).path,
+              Path::Skip);
+    EXPECT_EQ(probes, 1);
+    EXPECT_EQ(memory->attempts.load(), 1);
+    EXPECT_EQ(memory->loaded.load(), bytes);
+    EXPECT_EQ(cache.Get(resident, false, Admit, BuildRows, check).path,
+              Path::Hit);
+}
+
+TEST(RowHistogram, NegativeEntriesNeverDisplaceAResidentHistogram) {
+    auto memory = std::make_shared<TestMemory>();
+    Cache cache(Cache::kReservation, memory);
+    auto owner = std::make_shared<int>(1);
+    Cache::Key active{owner, owner, 1, 2};
+    auto check = [] {};
+    auto reject = [] { return false; };
+    ASSERT_EQ(cache.Get(active, true, Admit, BuildRows, check).path,
+              Path::Built);
+    for (int i = 2; i <= 600; ++i) {
+        EXPECT_EQ(
+            cache.Get({owner, owner, i, 2}, true, reject, BuildRows, check)
+                .path,
+            Path::Rejected);
+    }
+    EXPECT_EQ(cache.Get(active, false, Admit, BuildRows, check).path,
+              Path::Hit);
+    EXPECT_EQ(memory->attempts.load(), 1);
+}
+
+TEST(RowHistogram, CancelledProbeCanRetry) {
+    auto memory = std::make_shared<TestMemory>();
+    Cache cache(Cache::kReservation, memory);
+    auto owner = std::make_shared<int>(1);
+    Cache::Key key{owner, owner, 1, 2};
+    auto fail = []() -> bool { throw std::runtime_error("cancelled"); };
+    EXPECT_THROW(cache.Get(key, true, fail, BuildRows, [] {}),
+                 std::runtime_error);
+    EXPECT_EQ(memory->attempts.load(), 0);
+    EXPECT_EQ(cache.Get(key, true, Admit, BuildRows, [] {}).path, Path::Built);
+}
+
+TEST(RowHistogram, RejectedPrefixResumesAtFirstUnfinishedParent) {
+    Builder builder(4);
+    ASSERT_TRUE(builder.Add("hidden"));
+    ASSERT_TRUE(builder.EndRow());
+    ASSERT_TRUE(builder.Add("a"));
+    ASSERT_TRUE(builder.Add("a"));
+    ASSERT_TRUE(builder.EndRow());
+    ASSERT_TRUE(builder.Add("a"));
+    ASSERT_FALSE(builder.Add(std::string(Builder::kMaxBytes / 4 + 1, 'x')));
+    auto prefix = builder.TakeCompletedRows();
+    ASSERT_EQ(prefix->ends.size(), 2);
+    std::vector<bool> excluded{true, false, false, false};
+    Counts counts;
+    counts.Merge(prefix->keys, SumRows(*prefix, excluded, [] {}));
+    // Re-read the *entire* unfinished parent, followed by a new group.
+    EXPECT_FALSE(counts.Add("a"));
+    EXPECT_TRUE(counts.Add("b"));
+    EXPECT_FALSE(counts.Add("b"));
+    EXPECT_EQ(counts.dict.keys, (std::deque<std::string>{"a", "b"}));
+    EXPECT_EQ(counts.values, (std::vector<int64_t>{3, 2}));
 }
 
 TEST(RowHistogram, RejectionIsSpecificToTheGenerationAndPrefixIsPrivate) {
@@ -229,26 +338,29 @@ TEST(RowHistogram, RejectionIsSpecificToTheGenerationAndPrefixIsPrivate) {
         auto r = cache.Get(
             key,
             true,
-            []() { return Cache::Build{BuildRows().rows, false}; },
+            Admit,
+            []() {
+                return Cache::Build{BuildRows().rows, false};
+            },
             check);
         EXPECT_EQ(r.path, Path::Rejected);
         ASSERT_TRUE(r.rows);
         EXPECT_GT(memory->loaded.load(), 0);
         for (int i = 0; i < 30; ++i) {
-            auto next = cache.Get(key, true, BuildRows, check);
+            auto next = cache.Get(key, true, Admit, BuildRows, check);
             EXPECT_EQ(next.path, Path::Skip);
             EXPECT_FALSE(next.rows);
         }
         EXPECT_EQ(memory->attempts.load(), 1);
     }
     EXPECT_EQ(memory->loaded.load(), 0);
-    EXPECT_EQ(cache.Get({a, b, 2, 2}, false, BuildRows, check).path,
+    EXPECT_EQ(cache.Get({a, b, 2, 2}, false, Admit, BuildRows, check).path,
               Path::Scan);
-    EXPECT_EQ(cache.Get({a, b, 2, 2}, true, BuildRows, check).path,
+    EXPECT_EQ(cache.Get({a, b, 2, 2}, true, Admit, BuildRows, check).path,
               Path::Built);
-    EXPECT_EQ(cache.Get({b, a, 1, 2}, true, BuildRows, check).path,
+    EXPECT_EQ(cache.Get({b, a, 1, 2}, true, Admit, BuildRows, check).path,
               Path::Built);
-    EXPECT_EQ(cache.Get({a, b, 1, 3}, true, BuildRows, check).path,
+    EXPECT_EQ(cache.Get({a, b, 1, 3}, true, Admit, BuildRows, check).path,
               Path::Built);
 }
 
@@ -259,20 +371,21 @@ TEST(RowHistogram, PressureAndExceptionsDoNotPoisonCache) {
     Cache cache(Cache::kReservation, memory);
     auto check = []() {};
     memory->allow = false;
-    EXPECT_EQ(cache.Get(key, true, BuildRows, check).path, Path::Pressure);
+    EXPECT_EQ(cache.Get(key, true, Admit, BuildRows, check).path,
+              Path::Pressure);
     EXPECT_EQ(memory->loading.load(), 0);
     memory->allow = true;
     auto fail = []() -> Cache::Build { throw std::runtime_error("cancelled"); };
-    EXPECT_THROW(cache.Get(key, true, fail, check), std::runtime_error);
+    EXPECT_THROW(cache.Get(key, true, Admit, fail, check), std::runtime_error);
     EXPECT_EQ(memory->loading.load(), 0);
     EXPECT_EQ(memory->loaded.load(), 0);
-    auto built = cache.Get(key, true, BuildRows, check);
+    auto built = cache.Get(key, true, Admit, BuildRows, check);
     ASSERT_TRUE(built.rows);
     EXPECT_EQ(built.path, Path::Built);
     EXPECT_EQ(memory->attempts.load(), 3);
     EXPECT_EQ(memory->loading.load(), 0);
     EXPECT_EQ(memory->loaded.load(), built.rows->Bytes());
-    EXPECT_EQ(cache.Get(key, false, BuildRows, check).path, Path::Hit);
+    EXPECT_EQ(cache.Get(key, false, Admit, BuildRows, check).path, Path::Hit);
 }
 
 TEST(RowHistogram, PinnedReadersHoldBudgetUntilFinalRelease) {
@@ -282,22 +395,48 @@ TEST(RowHistogram, PinnedReadersHoldBudgetUntilFinalRelease) {
     auto check = []() {};
     {
         Cache cache(Cache::kReservation, memory);
-        reader = cache.Get({a, a, 1, 2}, true, BuildRows, check).rows;
+        reader = cache.Get({a, a, 1, 2}, true, Admit, BuildRows, check).rows;
         ASSERT_TRUE(reader);
-        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, BuildRows, check).path,
+        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, Admit, BuildRows, check).path,
                   Path::Pressure);
         a.reset();
-        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, BuildRows, check).path,
+        EXPECT_EQ(cache.Get({b, b, 1, 2}, true, Admit, BuildRows, check).path,
                   Path::Pressure);
         EXPECT_EQ(memory->loaded.load(), reader->Bytes());
         reader.reset();
         EXPECT_EQ(memory->loaded.load(), 0);
-        reader = cache.Get({b, b, 1, 2}, true, BuildRows, check).rows;
+        reader = cache.Get({b, b, 1, 2}, true, Admit, BuildRows, check).rows;
         ASSERT_TRUE(reader);
     }
     EXPECT_EQ(memory->loaded.load(), reader->Bytes());
     reader.reset();
     EXPECT_EQ(memory->loaded.load(), 0);
+}
+
+TEST(RowHistogram, EvictionSkipsPinnedEntries) {
+    auto memory = std::make_shared<TestMemory>();
+    auto owner = std::make_shared<int>(1);
+    const auto bytes = BuildRows().rows->Bytes();
+    Cache cache(Cache::kReservation + bytes, memory);
+    Cache::Key first{owner, owner, 1, 2};
+    Cache::Key second{owner, owner, 2, 2};
+    auto check = [] {};
+    auto pinned = cache.Get(first, true, Admit, BuildRows, check).rows;
+    ASSERT_TRUE(pinned);
+    ASSERT_EQ(cache.Get(second, true, Admit, BuildRows, check).path,
+              Path::Built);
+    auto third = [&] {
+        return cache.Get({owner, owner, 3, 2}, true, Admit, BuildRows, check);
+    };
+    // Both values are pinned, so no reservation can be made.
+    auto reader = cache.Get(second, false, Admit, BuildRows, check).rows;
+    ASSERT_TRUE(reader);
+    EXPECT_EQ(third().path, Path::Pressure);
+    EXPECT_EQ(memory->loading.load(), 0);
+    EXPECT_EQ(memory->loaded.load(), 2 * static_cast<int64_t>(bytes));
+    reader.reset();
+    EXPECT_EQ(third().path, Path::Built);
+    EXPECT_EQ(cache.Get(first, false, Admit, BuildRows, check).path, Path::Hit);
 }
 
 TEST(RowHistogram, ConcurrentReadersShareOneBuildAndCanCancel) {
@@ -311,37 +450,44 @@ TEST(RowHistogram, ConcurrentReadersShareOneBuildAndCanCancel) {
         return cache.Get(
             key,
             true,
+            Admit,
             [&]() {
                 entered.set_value();
-                proceed.wait();
+                EXPECT_EQ(proceed.wait_for(std::chrono::seconds(30)),
+                          std::future_status::ready);
                 return BuildRows();
             },
             []() {});
     });
-    entered.get_future().wait();
+    ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
     EXPECT_EQ(memory->loading.load(), Cache::kReservation);
-    EXPECT_EQ(cache.Get(key, false, BuildRows, []() {}).path, Path::Scan);
+    EXPECT_EQ(cache.Get(key, false, Admit, BuildRows, []() {}).path,
+              Path::Scan);
     EXPECT_THROW(cache.Get(key,
                            true,
+                           Admit,
                            BuildRows,
                            []() { throw std::runtime_error("cancelled"); }),
                  std::runtime_error);
     std::vector<std::future<Cache::Result>> readers;
-    std::atomic<size_t> waiting{0};
+    std::atomic<int> waiting{0};
+    std::promise<void> joined;
     for (int i = 0; i < 7; ++i) {
         readers.push_back(std::async(std::launch::async, [&]() {
             bool ready = false;
-            return cache.Get(key, true, BuildRows, [&]() {
+            return cache.Get(key, true, Admit, BuildRows, [&]() {
                 if (!ready) {
                     ready = true;
-                    ++waiting;
+                    if (++waiting == 7) {
+                        joined.set_value();
+                    }
                 }
             });
         }));
     }
-    for (int retry = 0; retry < 1000 && waiting != 7; ++retry) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    EXPECT_EQ(joined.get_future().wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
     release.set_value();
     auto first = builder.get();
     EXPECT_EQ(first.path, Path::Built);

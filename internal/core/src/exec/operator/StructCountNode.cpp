@@ -247,20 +247,18 @@ PhyStructCountNode::GetOutput() {
         return true;
     };
 
-    const bool candidate =
-        rows <= 524288 && offsets->GetTotalElementCount() >= 16 * rows;
+    const bool candidate = rows <= histogram::Builder::kMaxRows &&
+                           offsets->GetTotalElementCount() >= 16 * rows;
     using Path = histogram::Cache::Path;
-    auto build = [&]() -> histogram::Cache::Build {
-        auto collect = [&](int64_t first,
-                           int64_t last,
-                           histogram::Builder& builder,
-                           bool sample) {
-            return scan.template
-            operator()<false>(first, last, [&](const ArrayView* values) {
+    auto collect = [&](int64_t first,
+                       int64_t last,
+                       histogram::Builder& builder,
+                       bool sample) {
+        return scan.template operator()<false>(
+            first, last, [&](const ArrayView* values) {
                 if (values) {
                     const int32_t stride =
-                        sample ? 1 + std::max(0, values->length() - 1) / 256
-                               : 1;
+                        sample ? histogram::SampleStride(values->length()) : 1;
                     for (int64_t k = 0; k < values->length(); k += stride) {
                         if (!builder.Add(
                                 values->get_data_unchecked<std::string_view>(
@@ -271,14 +269,14 @@ PhyStructCountNode::GetOutput() {
                 }
                 return builder.EndRow();
             });
-        };
-        if (!histogram::WorthBuilding(
-                rows,
-                [&](int64_t begin, int64_t end, histogram::Builder& sample) {
-                    return collect(begin, end, sample, true);
-                })) {
-            return {nullptr, false};
-        }
+    };
+    auto probe = [&] {
+        return histogram::WorthBuilding(
+            rows, [&](int64_t first, int64_t last, histogram::Builder& sample) {
+                return collect(first, last, sample, true);
+            });
+    };
+    auto build = [&]() -> histogram::Cache::Build {
         histogram::Builder builder(rows);
         if (collect(0, rows, builder, false)) {
             if (auto complete = builder.Finish()) {
@@ -291,6 +289,7 @@ PhyStructCountNode::GetOutput() {
     auto [summary, path] = candidate
                                ? cache.Get(key,
                                            selected * 4 >= rows,
+                                           probe,
                                            build,
                                            [&]() { checkCancellation(ctx); })
                                : histogram::Cache::Result{nullptr, Path::Scan};

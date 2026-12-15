@@ -16,11 +16,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <iterator>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <utility>
 
 #include "RowHistogram.h"
 
@@ -30,27 +34,35 @@ namespace milvus::exec::histogram {
 // A reader can outlive eviction, so the final reader releases the charge.
 struct Memory {
     virtual ~Memory() = default;
-    virtual bool Reserve(size_t bytes) = 0;
-    virtual void Release(size_t bytes) = 0;
-    virtual void Charge(size_t bytes) = 0;
-    virtual void Refund(size_t bytes) = 0;
+    virtual bool
+    Reserve(size_t bytes) = 0;
+    virtual void
+    Release(size_t bytes) = 0;
+    virtual void
+    Charge(size_t bytes) = 0;
+    virtual void
+    Refund(size_t bytes) = 0;
 };
 
 class Cache {
  public:
     struct Key {
+        // Neither the column nor its element mapping is kept alive by a
+        // cached summary. Replacing either invalidates both hits and misses.
         std::weak_ptr<const void> column;
         std::weak_ptr<const void> offsets;
         int64_t field;
         size_t rows;
 
-        bool Expired() const {
+        bool
+        Expired() const {
             return column.expired() || offsets.expired();
         }
 
-        bool Matches(const Key& other) const {
-            return field == other.field && rows == other.rows &&
-                   !Expired() && column.lock() == other.column.lock() &&
+        bool
+        Matches(const Key& other) const {
+            return field == other.field && rows == other.rows && !Expired() &&
+                   column.lock() == other.column.lock() &&
                    offsets.lock() == other.offsets.lock();
         }
     };
@@ -74,8 +86,13 @@ class Cache {
         : limit_(limit), budget_(std::make_shared<Budget>(std::move(memory))) {
     }
 
-    template <typename Make, typename Check>
-    Result Get(const Key& key, bool eligible, Make&& make, Check&& check) {
+    template <typename Probe, typename Make, typename Check>
+    Result
+    Get(const Key& key,
+        bool eligible,
+        Probe&& probe,
+        Make&& make,
+        Check&& check) {
         std::shared_ptr<Slot> slot;
         {
             std::unique_lock lock(mutex_);
@@ -83,38 +100,29 @@ class Cache {
             if (it != slots_.end()) {
                 slot = *it;
                 slots_.splice(slots_.begin(), slots_, it);
-                if (!eligible && slot->building) {
-                    return {nullptr, Path::Scan};
-                }
-                const bool waited = slot->building;
-                while (slot->building) {
-                    if (slot->ready.wait_for(lock, std::chrono::milliseconds(10)) ==
-                        std::cv_status::timeout) {
-                        lock.unlock();
-                        check();
-                        lock.lock();
-                    }
-                }
-                if (!slot->summary) {
-                    return {nullptr, slot->rejected ? Path::Skip : Path::Pressure};
-                }
-                return {slot->summary, waited ? Path::Joined : Path::Hit};
+                return Lookup(slot, eligible, lock, check);
             }
             if (!eligible) {
                 return {nullptr, Path::Scan};
             }
-            if (!MakeRoom()) {
+            // Bound concurrent sampling without evicting a useful entry.
+            if (building_ >= limit_ / kReservation) {
                 return {nullptr, Path::Pressure};
             }
             slot = std::make_shared<Slot>(key);
             slots_.push_front(slot);
-            budget_->used += kReservation;
+            ++building_;
         }
 
-        // Do not hold the directory lock while reserving memory or reading chunks.
-        Reservation reservation(budget_);
+        // Run both I/O phases outside the directory lock. A failed probe
+        // never reserves build memory or evicts a resident histogram.
         try {
-            if (!reservation.Acquire()) {
+            if (!probe()) {
+                Publish(slot, nullptr, true);
+                return {nullptr, Path::Rejected};
+            }
+            Reservation reservation(budget_);
+            if (!reservation.Acquire(*this)) {
                 Publish(slot, nullptr, false);
                 return {nullptr, Path::Pressure};
             }
@@ -126,7 +134,8 @@ class Cache {
             auto result = reservation.Finish(std::move(built.rows));
             // Only the builder can consume a rejected prefix.
             Publish(slot, built.complete ? result : nullptr, !built.complete);
-            return {std::move(result), built.complete ? Path::Built : Path::Rejected};
+            return {std::move(result),
+                    built.complete ? Path::Built : Path::Rejected};
         } catch (...) {
             Publish(slot, nullptr, false);
             throw;
@@ -158,18 +167,25 @@ class Cache {
         explicit Reservation(std::shared_ptr<Budget> b) : budget(std::move(b)) {
         }
         Reservation(const Reservation&) = delete;
-        Reservation& operator=(const Reservation&) = delete;
+        Reservation&
+        operator=(const Reservation&) = delete;
         ~Reservation() {
             if (acquired) {
                 budget->manager->Release(kReservation);
             }
             budget->used -= remaining;
         }
-        bool Acquire() {
+        bool
+        Acquire(Cache& cache) {
             acquired = budget->manager->Reserve(kReservation);
-            return acquired;
+            if (!acquired || !cache.ReserveSpace()) {
+                return false;
+            }
+            remaining = kReservation;
+            return true;
         }
-        Summary Finish(Summary value) {
+        Summary
+        Finish(Summary value) {
             if (!value) {
                 return nullptr;
             }
@@ -184,7 +200,7 @@ class Cache {
         }
         std::shared_ptr<Budget> budget;
         bool acquired = false;
-        size_t remaining = kReservation;
+        size_t remaining = 0;
     };
 
     struct Slot {
@@ -199,7 +215,32 @@ class Cache {
 
     using Slots = std::list<std::shared_ptr<Slot>>;
 
-    Slots::iterator Find(const Key& key) {
+    template <typename Check>
+    static Result
+    Lookup(const std::shared_ptr<Slot>& slot,
+           bool eligible,
+           std::unique_lock<std::mutex>& lock,
+           Check& check) {
+        if (!eligible && slot->building) {
+            return {nullptr, Path::Scan};
+        }
+        const bool waited = slot->building;
+        while (slot->building) {
+            if (slot->ready.wait_for(lock, std::chrono::milliseconds(10)) ==
+                std::cv_status::timeout) {
+                lock.unlock();
+                check();
+                lock.lock();
+            }
+        }
+        if (!slot->summary) {
+            return {nullptr, slot->rejected ? Path::Skip : Path::Pressure};
+        }
+        return {slot->summary, waited ? Path::Joined : Path::Hit};
+    }
+
+    Slots::iterator
+    Find(const Key& key) {
         for (auto it = slots_.begin(); it != slots_.end();) {
             if (!(*it)->building && (*it)->key.Expired()) {
                 it = slots_.erase(it);
@@ -212,38 +253,73 @@ class Cache {
         return slots_.end();
     }
 
-    bool MakeRoom() {
-        if (limit_ < kReservation) {
-            return false;
+    bool
+    ReserveSpace() {
+        std::lock_guard lock(mutex_);
+        // A pinned reader can make a build impossible. In that case do
+        // not discard other summaries trying to satisfy the reservation.
+        const auto used = budget_->used.load();
+        const auto available = limit_ - kReservation;
+        if (used > available) {
+            size_t reclaimable = 0;
+            for (auto& slot : slots_) {
+                if (slot->summary.use_count() == 1) {
+                    reclaimable += slot->summary->Bytes();
+                }
+                if (reclaimable >= used - available) {
+                    break;
+                }
+            }
+            if (reclaimable < used - available) {
+                return false;
+            }
         }
         auto it = slots_.end();
-        while (budget_->used > limit_ - kReservation || slots_.size() >= 512) {
+        while (budget_->used > available) {
             if (it == slots_.begin()) {
                 return false;
             }
             --it;
-            if ((*it)->building || (*it)->summary.use_count() > 1 ||
-                (!(*it)->summary && slots_.size() < 512)) {
+            if ((*it)->summary.use_count() != 1) {
                 continue;
             }
             it = slots_.erase(it);
         }
+        budget_->used += kReservation;
         return true;
     }
 
-    void Publish(const std::shared_ptr<Slot>& slot, Summary summary, bool rejected) {
+    void
+    Publish(const std::shared_ptr<Slot>& slot, Summary summary, bool rejected) {
         {
             std::lock_guard lock(mutex_);
+            --building_;
             slot->summary = std::move(summary);
             slot->building = false;
             slot->rejected = rejected;
             if (!slot->summary && !rejected) {
                 slots_.remove(slot);
+            } else if (slots_.size() - building_ > kMaxEntries) {
+                // Drop a rejection marker before any resident value, even
+                // when the new marker is the only one.
+                auto it = std::find_if(
+                    slots_.rbegin(), slots_.rend(), [](const auto& s) {
+                        return s->rejected;
+                    });
+                if (it == slots_.rend()) {
+                    it = std::find_if(
+                        slots_.rbegin(), slots_.rend(), [](const auto& s) {
+                            return !s->building;
+                        });
+                }
+                slots_.erase(std::prev(it.base()));
             }
         }
         slot->ready.notify_all();
     }
 
+    static constexpr size_t kMaxEntries = 512;
+    size_t building_ = 0;
     const size_t limit_;
     std::shared_ptr<Budget> budget_;
     std::mutex mutex_;
