@@ -108,7 +108,8 @@ RankElements(QueryContext* ctx,
     }
     const auto id = node.value_;
     const auto* col = snap ? snap->GetColumn(id) : nullptr;
-    AssertInfo(offsets && (!snap || col),
+    AssertInfo(offsets && ctx->get_active_count() <= offsets->GetRowCount() &&
+                   (!snap || col),
                "missing column or offsets for extrema");
     const int64_t rows = ctx->get_active_count();
     constexpr int64_t batch = 8192;
@@ -219,9 +220,11 @@ PhyStructExtremaNode::GetOutput() {
     }
     auto input = GetColumnVector(input_);
     TargetBitmapView mask(input->GetRawData(), input->size());
-    AssertInfo(!node_->range_ || (!ctx->bitset_is_element_level() &&
-                                  mask.size() == ctx->get_active_count()),
-               "invalid document mask for filtered extrema");
+    const auto bits = node_->range_ ? ctx->get_active_count()
+                                    : ctx->get_active_element_count();
+    AssertInfo((!node_->range_ || !ctx->bitset_is_element_level()) &&
+                   bits >= 0 && mask.size() == static_cast<size_t>(bits),
+               "invalid ordered extrema selection");
     auto type = (*ctx->get_schema_snapshot())[node_->value_].get_element_type();
     if (type == DataType::FLOAT) {
         return node_->maximum_

@@ -98,6 +98,9 @@ func (counts *stringCounts) merge(results []*AggregationResult, maxGroups int64)
 		total += len(cols.keys)
 		largest = max(largest, len(cols.keys))
 	}
+	if current := counts.groups.Load(); current > maxGroups {
+		return groupLimitError(current, maxGroups)
+	}
 	if counts.shards == nil {
 		// Keep small merges serial. Bound both per-query fanout and the
 		// initial reservation when many partials contain the same keys.
@@ -115,9 +118,19 @@ func (counts *stringCounts) merge(results []*AggregationResult, maxGroups int64)
 	if len(counts.shards) == 1 {
 		return counts.mergeShard(0, inputs, maxGroups)
 	}
-	// One routing byte per input row. Shards still compare the full key.
-	var routes sync.WaitGroup
+	counts.partition(inputs)
+	var merges errgroup.Group
 	for id := range counts.shards {
+		merges.Go(func() error { return counts.mergeShard(id, inputs, maxGroups) })
+	}
+	return merges.Wait()
+}
+
+// Partition records a routing byte per row without copying the input keys.
+// The map in each shard still compares the full key.
+func (counts *stringCounts) partition(inputs []countColumns) {
+	var routes sync.WaitGroup
+	for id := range min(len(counts.shards), len(inputs)) {
 		routes.Go(func() {
 			for i := id; i < len(inputs); i += len(counts.shards) {
 				cols := &inputs[i]
@@ -131,11 +144,6 @@ func (counts *stringCounts) merge(results []*AggregationResult, maxGroups int64)
 		})
 	}
 	routes.Wait()
-	var workers errgroup.Group
-	for id := range counts.shards {
-		workers.Go(func() error { return counts.mergeShard(id, inputs, maxGroups) })
-	}
-	return workers.Wait()
 }
 
 func (counts *stringCounts) mergeShard(id int, inputs []countColumns, maxGroups int64) error {

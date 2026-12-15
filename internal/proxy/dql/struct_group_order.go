@@ -18,11 +18,13 @@ package dql
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -39,6 +41,9 @@ func planStructGroupOrder(schema *schemapb.CollectionSchema, query *planpb.Query
 	outputs, groups, specs []string, aggregates []agg.AggregateBase,
 ) (*structGroupOrder, error) {
 	columns := slices.Clone(outputs)
+	for i, name := range columns {
+		columns[i] = strings.TrimSpace(name)
+	}
 	keys := make([]int64, 0, len(groups))
 	for _, name := range groups {
 		pos := slices.Index(columns, name)
@@ -69,6 +74,9 @@ func planStructGroupOrder(schema *schemapb.CollectionSchema, query *planpb.Query
 	if err != nil {
 		return nil, err
 	}
+	if len(fields) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("empty aggregate order")
+	}
 	fields, err = orderby.AppendGroupByTieBreakers(fields, keys, result)
 	if err != nil {
 		return nil, err
@@ -97,7 +105,7 @@ func (order *structGroupOrder) extremaOrder(schema *schemapb.CollectionSchema, q
 	}
 	value := typeutil.GetFieldByID(schema, op.GetFieldId())
 	if !pk.GetIsPrimaryKey() || pk.GetDataType() != schemapb.DataType_Int64 ||
-		value.GetDataType() != schemapb.DataType_Array || value.GetElementNullable() ||
+		value.GetDataType() != schemapb.DataType_Array || value.GetNullable() || value.GetElementNullable() ||
 		!typeutil.IsStructSubField(value.GetName()) ||
 		(value.GetElementType() != schemapb.DataType_Float && value.GetElementType() != schemapb.DataType_Double) {
 		return nil

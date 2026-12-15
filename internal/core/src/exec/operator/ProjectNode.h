@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "Operator.h"
+#include "exec/operator/ElementBatch.h"
 #include "plan/PlanNode.h"
 
 namespace milvus {
@@ -66,7 +67,7 @@ class PhyProjectNode : public Operator {
     ProjectElements(const TargetBitmapView& mask);
 
     std::optional<FieldId> element_field_;
-    int64_t next_row_{0};
+    ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;
     bool is_finished_{false};
     const std::vector<FieldId> fields_to_project_;

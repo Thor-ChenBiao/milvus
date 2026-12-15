@@ -23,20 +23,13 @@
 #include "common/ArrayValue.h"
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
+#include "exec/expression/Utils.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
 namespace {
 
-// A run is contiguous within one parent. Sibling columns consume the same
-// selection even when their physical chunks have different boundaries.
-struct ElementRun {
-    int64_t row;
-    int32_t start;
-    int32_t count;
-};
-
-constexpr int64_t kBatchElements = 32768;
+constexpr int32_t kBatchElements = 32768;
 
 template <typename Rows>
 void
@@ -45,6 +38,16 @@ AppendElements(const Rows& row,
                DataType type,
                ColumnVector& output,
                size_t& dst) {
+    const auto length = [&] {
+        if constexpr (std::is_same_v<Rows, ArrayView>) {
+            return row.length();
+        } else {
+            return row.size();
+        }
+    }();
+    AssertInfo(static_cast<size_t>(run.start) + run.count <=
+                   static_cast<size_t>(length),
+               "inconsistent sibling array length");
     auto append = [&]<typename T>() {
         for (int32_t j = run.start; j < run.start + run.count; ++j, ++dst) {
             bool valid;
@@ -157,41 +160,21 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
         offsets != nullptr, "missing StructArray offsets for {}", id.get());
     const bool filtered = query_context_->bitset_is_element_level();
     const auto parent = GetStructNameForArrayField((*schema)[id]);
-    AssertInfo(!filtered || query_context_->get_struct_name() == *parent,
-               "aggregate and filter must use the same StructArray");
+    AssertInfo(
+        parent && (!filtered || query_context_->get_struct_name() == *parent),
+        "aggregate and filter must use the same StructArray");
     const auto rows = query_context_->get_active_count();
+    const auto bits =
+        filtered ? query_context_->get_active_element_count() : rows;
+    AssertInfo(rows >= 0 && rows <= offsets->GetRowCount() && bits >= 0 &&
+                   mask.size() == static_cast<size_t>(bits),
+               "invalid selection for StructArray projection");
     std::vector<ElementRun> runs;
-    int64_t count = 0;
-    // Input is already filtered for the query snapshot, deletes, and TTL.
-    // A set bit excludes a row (or element for element_filter).
-    while (next_row_ < rows && count < kBatchElements) {
-        const auto row = next_row_++;
-        if (!filtered && mask[row]) {
-            continue;
-        }
-        auto [start, end] = offsets->ElementIDRangeOfRow(row);
-        if (start == end || !offsets->IsRowValid(row)) {
-            continue;
-        }
-        if (!filtered) {
-            runs.push_back({row, 0, end - start});
-            count += end - start;
-            continue;
-        }
-        for (auto i = start; i < end;) {
-            if (mask[i]) {
-                ++i;
-                continue;
-            }
-            auto begin = i++;
-            while (i < end && !mask[i]) {
-                ++i;
-            }
-            runs.push_back({row, begin - start, i - begin});
-            count += i - begin;
-        }
-    }
-    is_finished_ = next_row_ == rows;
+    const auto count =
+        cursor_.Next(*offsets, mask, filtered, rows, kBatchElements, runs, [&] {
+            checkCancellation(query_context_);
+        });
+    is_finished_ = cursor_.row == rows;
     if (count == 0) {
         return nullptr;
     }

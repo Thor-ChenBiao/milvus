@@ -51,6 +51,8 @@ func TestStructOrderAfterMerge(t *testing.T) {
 	order, err = plan("items[k]:desc")
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, order.positions)
+	_, err = plan("  ")
+	require.Error(t, err)
 	_, err = plan("items[v]:asc")
 	require.Error(t, err)
 }
@@ -142,5 +144,50 @@ func TestScalarGroupOrderByCount(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{key}, r.GetFieldsData()[1].GetScalars().GetStringData().GetData())
 		require.Equal(t, []int64{12, 8, 8}[i], r.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+	}
+}
+
+func TestValidateElementScope(t *testing.T) {
+	child := func(name string, id int64) *schemapb.StructArrayFieldSchema {
+		return &schemapb.StructArrayFieldSchema{Name: name, Fields: []*schemapb.FieldSchema{{FieldID: id, Name: name + "[v]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float}}}
+	}
+	schema := &schemapb.CollectionSchema{
+		Fields:            []*schemapb.FieldSchema{{FieldID: 100, Name: "id"}, {FieldID: 101, Name: "duration"}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{child("items", 102), child("other", 103)},
+	}
+	schema.StructArrayFields[0].Fields = append(schema.StructArrayFields[0].Fields,
+		&schemapb.FieldSchema{FieldID: 104, Name: "items[tags]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array})
+	for _, tc := range []struct {
+		name    string
+		key     int64
+		fields  []int64
+		filter  string
+		invalid bool
+	}{
+		{"parent keys", 100, []int64{102}, "", false},
+		{"ordinary aggregation", 100, []int64{101, 0}, "", false},
+		{"child grouping", 102, []int64{0}, "", false},
+		{"explicit element count", 100, []int64{102, 0}, "items", false},
+		{"ambiguous count", 100, []int64{102, 0}, "", true},
+		{"repeated parent measure", 102, []int64{101}, "", true},
+		{"sibling arrays", 102, []int64{103}, "", true},
+		{"nested array", 104, []int64{0}, "", true},
+		{"wrong filter", 100, []int64{102}, "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &planpb.QueryPlanNode{GroupByFieldIds: []int64{tc.key}}
+			for _, id := range tc.fields {
+				q.Aggregates = append(q.Aggregates, &planpb.Aggregate{Op: planpb.AggregateOp_count, FieldId: id})
+			}
+			if tc.filter != "" {
+				q.Predicates = &planpb.Expr{Expr: &planpb.Expr_ElementFilterExpr{ElementFilterExpr: &planpb.ElementFilterExpr{StructName: tc.filter}}}
+			}
+			_, err := validateAggregateScope(schema, q)
+			if tc.invalid {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
 	}
 }

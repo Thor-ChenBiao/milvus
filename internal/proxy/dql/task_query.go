@@ -221,31 +221,67 @@ func validateAggregateScope(schema *schemapb.CollectionSchema, query *planpb.Que
 	if len(schema.GetStructArrayFields()) == 0 || (len(query.GetGroupByFieldIds()) == 0 && len(query.GetAggregates()) == 0) {
 		return false, nil
 	}
-	used := make(map[int64]bool)
-	for _, id := range query.GetGroupByFieldIds() {
-		used[id] = true
+	// Retain the schema entry as well as its owner. A projection can
+	// reference the same child in several aggregates.
+	type childField struct {
+		parent string
+		field  *schemapb.FieldSchema
 	}
-	for _, op := range query.GetAggregates() {
-		used[op.GetFieldId()] = true
-	}
-	nested := false
-	scope := query.GetPredicates().GetElementFilterExpr().GetStructName()
+	children := make(map[int64]childField)
 	for _, parent := range schema.GetStructArrayFields() {
 		for _, field := range parent.GetFields() {
-			if !used[field.GetFieldID()] {
-				continue
-			}
-			if scope != "" && scope != parent.GetName() {
-				return false, merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, parent.GetName())
-			}
-			if field.GetDataType() != schemapb.DataType_Array || field.GetElementType() == schemapb.DataType_Array {
-				return false, merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
-			}
-			scope = parent.GetName()
-			nested = true
+			children[field.GetFieldID()] = childField{parent.GetName(), field}
 		}
 	}
-	return nested, nil
+	filter := query.GetPredicates().GetElementFilterExpr().GetStructName()
+	scope := filter
+	hasChild, star := false, false
+	var parentMeasure int64
+	bind := func(id int64) error {
+		child, ok := children[id]
+		if !ok {
+			return nil
+		}
+		if scope != "" && scope != child.parent {
+			return merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, child.parent)
+		}
+		field := child.field
+		if field.GetDataType() != schemapb.DataType_Array || agg.ProjectionType(field) == schemapb.DataType_Array || field.GetElementType() == schemapb.DataType_None {
+			return merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
+		}
+		scope = child.parent
+		hasChild = true
+		return nil
+	}
+	for _, id := range query.GetGroupByFieldIds() {
+		if err := bind(id); err != nil {
+			return false, err
+		}
+	}
+	childKey := hasChild
+	for _, op := range query.GetAggregates() {
+		id := op.GetFieldId()
+		switch {
+		case id == 0:
+			star = true
+		case children[id].field == nil:
+			parentMeasure = id
+		default:
+			if err := bind(id); err != nil {
+				return false, err
+			}
+		}
+	}
+	if !hasChild {
+		return false, nil
+	}
+	if parentMeasure != 0 {
+		return false, merr.WrapErrParameterInvalidMsg("cannot aggregate parent field %s together with elements of %s", typeutil.GetFieldByID(schema, parentMeasure).GetName(), scope)
+	}
+	if star && !childKey && filter == "" {
+		return false, merr.WrapErrParameterInvalidMsg("count(*) with a child aggregate requires an element filter or a child grouping key")
+	}
+	return true, nil
 }
 
 func validateGroupByFieldSchema(field *schemapb.FieldSchema) error {
