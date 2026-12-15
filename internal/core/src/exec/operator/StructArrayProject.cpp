@@ -259,9 +259,9 @@ RowVectorPtr
 PhyProjectNode::ProjectFilteredExtrema(const TargetBitmapView& mask) {
     const auto schema = query_context_->get_schema_snapshot();
     const auto rows = query_context_->get_active_count();
-    AssertInfo(!query_context_->bitset_is_element_level() &&
-                   mask.size() == rows && fields_to_project_.size() == 2 &&
-                   element_field_ &&
+    AssertInfo(!query_context_->bitset_is_element_level() && rows >= 0 &&
+                   mask.size() == static_cast<size_t>(rows) &&
+                   fields_to_project_.size() == 2 && element_field_ &&
                    fields_to_project_.back() == *element_field_,
                "invalid input to filtered extrema projection");
     const auto& key = (*schema)[fields_to_project_.front()];
