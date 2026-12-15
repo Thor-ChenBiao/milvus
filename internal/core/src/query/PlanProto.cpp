@@ -458,8 +458,9 @@ ExtremaBudget(const proto::plan::QueryPlanNode& query,
     const auto key = FieldId(query.group_by_field_ids(0));
     const auto value = FieldId(aggregate.field_id());
     const auto& field = (*schema)[value];
-    if (schema->get_primary_field_id() != key ||
-        schema->GetFieldType(key) != DataType::INT64 || field.is_nullable() ||
+    const auto pk = schema->get_primary_field_id();
+    if (!pk || *pk != key || schema->GetFieldType(key) != DataType::INT64 ||
+        field.get_data_type() != DataType::ARRAY || field.is_nullable() ||
         field.is_element_nullable()) {
         return 0;
     }
@@ -557,6 +558,74 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
     }
 }
 
+// Accept the entire element predicate or keep the original bitmap operator.
+// In particular, never take a range out of a conjunction on several fields.
+static std::optional<plan::ElementRange>
+ExtremaRange(const plan::ElementFilterBitsNode& filter,
+             const FieldMeta& field) {
+    if (field.is_element_nullable() || field.is_native_list_array() ||
+        GetStructNameForArrayField(field) != filter.struct_name()) {
+        return std::nullopt;
+    }
+    const auto& predicate = filter.element_filter();
+    auto matches = [&](const expr::ColumnInfo& column) {
+        return column.element_level_ && column.field_id_ == field.get_id() &&
+               column.nested_path_.empty() &&
+               column.element_type_ == field.get_element_type();
+    };
+    auto interval =
+        [&](const planpb::GenericValue& low,
+            const planpb::GenericValue& high,
+            bool include_low,
+            bool include_high) -> std::optional<plan::ElementRange> {
+        if (!low.has_float_val() || !high.has_float_val()) {
+            return std::nullopt;
+        }
+        const double lo = low.float_val(), hi = high.float_val();
+        const double bound = field.get_element_type() == DataType::FLOAT
+                                 ? std::numeric_limits<float>::max()
+                                 : std::numeric_limits<double>::max();
+        if (!(lo >= -bound && hi <= bound && lo <= hi)) {
+            return std::nullopt;
+        }
+        return plan::ElementRange{lo, hi, include_low, include_high};
+    };
+    if (const auto* range =
+            dynamic_cast<const expr::BinaryRangeFilterExpr*>(predicate.get());
+        range && matches(range->column_)) {
+        return interval(range->lower_val_,
+                        range->upper_val_,
+                        range->lower_inclusive_,
+                        range->upper_inclusive_);
+    }
+    const auto* both =
+        dynamic_cast<const expr::LogicalBinaryExpr*>(predicate.get());
+    if (!both || both->op_type_ != expr::LogicalBinaryExpr::OpType::And ||
+        both->inputs().size() != 2) {
+        return std::nullopt;
+    }
+    const auto* lo = dynamic_cast<const expr::UnaryRangeFilterExpr*>(
+        both->inputs()[0].get());
+    const auto* hi = dynamic_cast<const expr::UnaryRangeFilterExpr*>(
+        both->inputs()[1].get());
+    if (!lo || !hi || !matches(lo->column_) || !matches(hi->column_)) {
+        return std::nullopt;
+    }
+    if (lo->op_type_ == planpb::LessThan || lo->op_type_ == planpb::LessEqual) {
+        std::swap(lo, hi);
+    }
+    if ((lo->op_type_ != planpb::GreaterThan &&
+         lo->op_type_ != planpb::GreaterEqual) ||
+        (hi->op_type_ != planpb::LessThan &&
+         hi->op_type_ != planpb::LessEqual)) {
+        return std::nullopt;
+    }
+    return interval(lo->val_,
+                    hi->val_,
+                    lo->op_type_ == planpb::GreaterEqual,
+                    hi->op_type_ == planpb::LessEqual);
+}
+
 // Helper function to build ProjectNode and AggregationNode
 plan::PlanNodePtr
 BuildProjectAndAggregationNodes(
@@ -583,13 +652,27 @@ BuildProjectAndAggregationNodes(
                 break;
             }
         }
+        std::optional<plan::ProjectNode::FilteredExtrema> extrema;
+        const auto* filter =
+            dynamic_cast<const plan::ElementFilterBitsNode*>(plannode.get());
+        if (element_field && filter && aggregates.size() == 1 &&
+            aggregates.front().extrema_topk_ > 0) {
+            const auto& field = (*schema)[*element_field];
+            if (auto range = ExtremaRange(*filter, field)) {
+                extrema.emplace(*range,
+                                query.aggregates(0).op() == planpb::max);
+            }
+        }
+        // The fused projection consumes the same MVCC and document mask.
+        // Only the element bitmap is redundant.
         plannode = std::make_shared<plan::ProjectNode>(
             milvus::plan::GetNextPlanNodeId(),
             std::move(project_id_list),
             std::move(project_name_list),
             std::move(project_type_list),
-            sources,
-            element_field);
+            extrema ? filter->sources() : sources,
+            element_field,
+            extrema);
     }
 
     // Build AggregationNode

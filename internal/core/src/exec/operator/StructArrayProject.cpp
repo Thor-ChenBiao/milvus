@@ -23,6 +23,7 @@
 #include "common/ArrayValue.h"
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
+#include "exec/operator/query-agg/FilteredExtremum.h"
 #include "segcore/Utils.h"
 
 namespace milvus::exec {
@@ -86,25 +87,19 @@ AppendElements(const Rows& row,
     }
 }
 
-ColumnVectorPtr
-ReadElements(QueryContext* ctx,
-             const FieldMeta& field,
-             const std::vector<ElementRun>& runs,
-             size_t count) {
+template <typename Visit, typename Null>
+void
+VisitArrays(QueryContext* ctx,
+            const FieldMeta& field,
+            const std::vector<ElementRun>& runs,
+            Visit&& visit,
+            Null&& append_nulls) {
     const auto id = field.get_id();
-    const auto type = field.get_element_type();
-    auto result = std::make_shared<ColumnVector>(type, count);
     auto snap = ctx->get_read_snapshot();
     const auto* seg = ctx->get_segment();
     auto* op = ctx->get_op_context();
     const auto* col = snap ? snap->GetColumn(id) : nullptr;
     AssertInfo(!snap || col, "aggregate field {} is not loaded", id.get());
-    size_t dst = 0;
-    auto append_nulls = [&](const ElementRun& run) {
-        for (int32_t j = 0; j < run.count; ++j) {
-            result->nullAt(dst++);
-        }
-    };
     if (snap) {
         // Take borrows the ordered offsets. Consume each view before the
         // next access can release the current cell.
@@ -122,7 +117,7 @@ ReadElements(QueryContext* ctx,
             for (size_t i = 0; i < runs.size(); ++i) {
                 const auto item = items[i];
                 if (item.is_valid) {
-                    AppendElements(*item.value, runs[i], type, *result, dst);
+                    visit(*item.value, runs[i]);
                 } else {
                     append_nulls(runs[i]);
                 }
@@ -151,7 +146,7 @@ ReadElements(QueryContext* ctx,
                     if (validity && !validity[row]) {
                         append_nulls(run);
                     } else {
-                        AppendElements(rows[row], run, type, *result, dst);
+                        visit(rows[row], run);
                     }
                 }
             };
@@ -169,11 +164,138 @@ ReadElements(QueryContext* ctx,
             }
         }
     }
+}
+
+ColumnVectorPtr
+ReadElements(QueryContext* ctx,
+             const FieldMeta& field,
+             const std::vector<ElementRun>& runs,
+             size_t count) {
+    const auto type = field.get_element_type();
+    auto result = std::make_shared<ColumnVector>(type, count);
+    size_t dst = 0;
+    auto append_nulls = [&](const ElementRun& run) {
+        for (int32_t j = 0; j < run.count; ++j) {
+            result->nullAt(dst++);
+        }
+    };
+    VisitArrays(
+        ctx,
+        field,
+        runs,
+        [&](const auto& row, const ElementRun& run) {
+            AppendElements(row, run, type, *result, dst);
+        },
+        append_nulls);
     AssertInfo(dst == count, "aggregate projection size mismatch");
     return result;
 }
 
+ColumnVectorPtr
+ReadParents(QueryContext* ctx,
+            const FieldMeta& field,
+            const std::vector<int64_t>& parents) {
+    const int64_t count = parents.size();
+    TargetBitmap valid(count);
+    auto data = bulk_script_field_data(ctx->get_op_context(),
+                                       field.get_id(),
+                                       field.get_data_type(),
+                                       parents.data(),
+                                       count,
+                                       ctx->get_segment(),
+                                       valid,
+                                       ctx->get_read_snapshot());
+    const auto nulls = count - valid.count();
+    return std::make_shared<ColumnVector>(
+        std::move(data), std::move(valid), nulls);
+}
+
+// A run may end at a batch boundary. The downstream extrema accumulator
+// merges every contribution to the same key, including split parent rows.
+template <typename T, bool Maximum>
+RowVectorPtr
+ReduceRuns(QueryContext* ctx,
+           const FieldMeta& key,
+           const FieldMeta& value,
+           const std::vector<ElementRun>& runs,
+           const plan::ElementRange& range) {
+    FilteredExtremum<T, Maximum> op(range);
+    std::vector<int64_t> parents;
+    std::vector<T> scores;
+    parents.reserve(runs.size());
+    scores.reserve(runs.size());
+    auto reduce = [&](const auto& row, const ElementRun& run) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ArrayView>) {
+            AssertInfo(run.start + run.count <= row.length(),
+                       "invalid extrema element run");
+            auto score = op.Reduce(
+                static_cast<const char*>(row.data()) + run.start * sizeof(T),
+                run.count);
+            if (score) {
+                parents.push_back(run.row);
+                scores.push_back(*score);
+            }
+        } else {
+            ThrowInfo(Unsupported,
+                      "unexpected array layout for filtered extrema");
+        }
+    };
+    VisitArrays(ctx, value, runs, reduce, [](const ElementRun&) {});
+    if (parents.empty()) {
+        return nullptr;
+    }
+    auto values =
+        std::make_shared<ColumnVector>(value.get_element_type(), scores.size());
+    for (size_t i = 0; i < scores.size(); ++i) {
+        values->template SetValueAt<T>(i, scores[i]);
+    }
+    return std::make_shared<RowVector>(
+        std::vector<VectorPtr>{ReadParents(ctx, key, parents), values});
+}
+
 }  // namespace
+
+RowVectorPtr
+PhyProjectNode::ProjectFilteredExtrema(const TargetBitmapView& mask) {
+    const auto schema = query_context_->get_schema_snapshot();
+    const auto rows = query_context_->get_active_count();
+    AssertInfo(!query_context_->bitset_is_element_level() &&
+                   mask.size() == rows && fields_to_project_.size() == 2 &&
+                   element_field_ &&
+                   fields_to_project_.back() == *element_field_,
+               "invalid input to filtered extrema projection");
+    const auto& key = (*schema)[fields_to_project_.front()];
+    const auto& field = (*schema)[*element_field_];
+    auto offsets = query_context_->get_struct_element_offsets(*element_field_);
+    AssertInfo(offsets, "missing StructArray offsets for filtered extrema");
+    std::vector<ElementRun> runs;
+    // A batch without matching values does not imply end of input.
+    while (!is_finished_) {
+        auto count = cursor_.Next(
+            *offsets, mask, false, rows, kBatchElements, runs, [&] {
+                checkCancellation(query_context_);
+            });
+        is_finished_ = cursor_.row == rows;
+        if (count == 0) {
+            return nullptr;
+        }
+        auto project = [&]<typename T>() {
+            const auto& range = filtered_extrema_->range;
+            return filtered_extrema_->maximum
+                       ? ReduceRuns<T, true>(
+                             query_context_, key, field, runs, range)
+                       : ReduceRuns<T, false>(
+                             query_context_, key, field, runs, range);
+        };
+        auto batch = field.get_element_type() == DataType::FLOAT
+                         ? project.template operator()<float>()
+                         : project.template operator()<double>();
+        if (batch) {
+            return batch;
+        }
+    }
+    return nullptr;
+}
 
 RowVectorPtr
 PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
@@ -212,19 +334,7 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
                     parents.insert(parents.end(), run.count, run.row);
                 }
             }
-            TargetBitmap valid(count);
-            auto data =
-                bulk_script_field_data(op_context_,
-                                       fid,
-                                       field.get_data_type(),
-                                       parents.data(),
-                                       count,
-                                       segment_,
-                                       valid,
-                                       query_context_->get_read_snapshot());
-            auto nulls = count - valid.count();
-            columns.push_back(std::make_shared<ColumnVector>(
-                std::move(data), std::move(valid), nulls));
+            columns.push_back(ReadParents(query_context_, field, parents));
         }
     }
     return std::make_shared<RowVector>(std::move(columns));

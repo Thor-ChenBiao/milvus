@@ -32,6 +32,7 @@
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "pb/plan.pb.h"
+#include "plan/ElementRange.h"
 #include "rescores/Scorer.h"
 
 namespace milvus {
@@ -316,16 +317,23 @@ class ElementFilterBitsNode : public PlanNode {
 
 class ProjectNode : public PlanNode {
  public:
+    struct FilteredExtrema {
+        ElementRange range;
+        bool maximum;
+    };
+
     ProjectNode(const PlanNodeId& id,
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
                 std::vector<PlanNodePtr> sources = {},
-                std::optional<FieldId> element_field = std::nullopt)
+                std::optional<FieldId> element_field = std::nullopt,
+                std::optional<FilteredExtrema> extrema = std::nullopt)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
           element_field_(element_field),
+          filtered_extrema_(extrema),
           output_type_(std::make_shared<RowType>(std::move(field_names),
                                                  std::move(field_types))) {
     }
@@ -356,6 +364,11 @@ class ProjectNode : public PlanNode {
         return element_field_;
     }
 
+    const std::optional<FilteredExtrema>&
+    GetFilteredExtrema() const {
+        return filtered_extrema_;
+    }
+
     const std::vector<FieldId>&
     FieldsToProject() const {
         return field_ids_;
@@ -365,6 +378,7 @@ class ProjectNode : public PlanNode {
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
     const std::optional<FieldId> element_field_;
+    const std::optional<FilteredExtrema> filtered_extrema_;
     const RowTypePtr output_type_;
 };
 

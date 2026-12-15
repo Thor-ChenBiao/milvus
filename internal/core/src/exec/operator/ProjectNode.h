@@ -66,7 +66,11 @@ class PhyProjectNode : public Operator {
     RowVectorPtr
     ProjectElements(const TargetBitmapView& mask);
 
+    RowVectorPtr
+    ProjectFilteredExtrema(const TargetBitmapView& mask);
+
     std::optional<FieldId> element_field_;
+    const std::optional<plan::ProjectNode::FilteredExtrema> filtered_extrema_;
     ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;
     bool is_finished_{false};
