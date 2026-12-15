@@ -16,6 +16,19 @@ func ProjectionType(field *schemapb.FieldSchema) schemapb.DataType {
 	return field.GetDataType()
 }
 
+// GroupKeyField returns the scalar key used by both grouping and final ordering.
+// Never change the array field in the collection schema.
+func GroupKeyField(field *schemapb.FieldSchema) *schemapb.FieldSchema {
+	dt := ProjectionType(field)
+	if dt == field.GetDataType() {
+		return field
+	}
+	return &schemapb.FieldSchema{
+		FieldID: field.GetFieldID(), Name: field.GetName(),
+		DataType: dt, Nullable: field.GetElementNullable(),
+	}
+}
+
 func isSupportedAggFieldType(aggregateName string, dt schemapb.DataType) bool {
 	switch aggregateName {
 	case kCount:

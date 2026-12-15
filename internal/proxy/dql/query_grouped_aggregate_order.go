@@ -78,7 +78,7 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 			if err != nil {
 				return nil, err
 			}
-			inputType = field.GetDataType()
+			inputType = agg.ProjectionType(field)
 		} else if op != "count" {
 			return nil, merr.WrapErrParameterInvalidMsg("only count(*) accepts '*'")
 		}
@@ -96,14 +96,26 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 			needsStableMerge = true
 		}
 	}
-	if len(metrics) == 0 {
+	// A child key is scalar only after element projection. Use the same key
+	// types for explicit sort keys and implicit tie-breakers.
+	keys := schema.CollectionSchema
+	if slices.ContainsFunc(groups, typeutil.IsStructSubField) {
+		keys = &schemapb.CollectionSchema{Fields: make([]*schemapb.FieldSchema, 0, len(groupIDs))}
+		for _, id := range groupIDs {
+			field, err := schema.SchemaHelper.GetFieldFromID(id)
+			if err != nil {
+				return nil, err
+			}
+			keys.Fields = append(keys.Fields, agg.GroupKeyField(field))
+		}
+	} else if len(metrics) == 0 {
 		return nil, nil
 	}
-	order, err := orderby.ParseOrderByFields(specs, schema.CollectionSchema, metrics...)
+	order, err := orderby.ParseOrderByFields(specs, keys, metrics...)
 	if err != nil {
 		return nil, err
 	}
-	order, err = orderby.AppendGroupByTieBreakers(order, groupIDs, schema.CollectionSchema)
+	order, err = orderby.AppendGroupByTieBreakers(order, groupIDs, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +158,7 @@ func (o *groupedAggregateOrder) pipeline(schema *schemapb.CollectionSchema, grou
 	}
 	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupIDs, aggregates, outputMap))
 	b.Add(queryutil.OpOrderByLimit, ch(chanReduced), ch(chanSorted), queryutil.NewOrderByLimitOperatorWithPositions(o.order, o.positions, offset+limit))
-	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewSliceOperator(limit, offset))
+	b.Add(queryutil.OpSlice, ch(chanSorted), out(), queryutil.NewAggregateSliceOperator(limit, offset))
 	return &QueryPipeline{pipeline: b.Build(), schema: schema}
 }
 

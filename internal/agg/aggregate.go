@@ -26,7 +26,7 @@ func NeedsStableGroupMerge(groupIDs []int64, aggregates []*planpb.Aggregate, sch
 			return true
 		case planpb.AggregateOp_sum, planpb.AggregateOp_avg:
 			field := typeutil.GetFieldByID(schema, a.GetFieldId())
-			if field == nil || typeutil.IsFloatingType(field.GetDataType()) {
+			if field == nil || typeutil.IsFloatingType(ProjectionType(field)) {
 				return true
 			}
 		}

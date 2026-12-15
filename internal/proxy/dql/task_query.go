@@ -630,9 +630,6 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
-	if err := agg.ValidateElementScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
-		return err
-	}
 
 	t.aggregateOrder, err = planGroupedAggregateOrder(t.queryParams.orderByFields, outputFields, t.queryParams.groupByFields,
 		groupByFieldsIDs, len(t.userAggregates) != 0, schema)
@@ -663,6 +660,10 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.Aggregates = agg.AggregatesToPB(aggregates)
 	t.plan.GetQuery().Aggregates = t.Aggregates
+	// Sort-only aggregates must belong to the same array as visible fields.
+	if err := agg.ValidateElementScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
+		return err
+	}
 	t.plan.GetQuery().OrderByFields = t.OrderByFields
 	if agg.HasPercentile(t.Aggregates) {
 		if t.viewQueryClient == nil {
@@ -941,7 +942,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Both are safe without a limit, so exempt them from the limit requirement.
 	hasAgg := len(t.GetAggregates()) > 0
 
-	if userPlanAlwaysTrue && t.Limit == typeutil.Unlimited && !hasAgg {
+	if userPlanAlwaysTrue && queryParams.limit == typeutil.Unlimited && !hasAgg {
 		return merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
 	}
 

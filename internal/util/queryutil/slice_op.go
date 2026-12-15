@@ -34,8 +34,9 @@ import (
 // multiple elements, and offset/limit boundaries can fall mid-document,
 // requiring ElementIndices trimming.
 type SliceOperator struct {
-	limit  int64
-	offset int64
+	limit           int64
+	offset          int64
+	keepEmptySchema bool
 }
 
 // NewSliceOperator creates a new slice operator.
@@ -46,6 +47,12 @@ func NewSliceOperator(limit, offset int64) *SliceOperator {
 		limit:  limit,
 		offset: offset,
 	}
+}
+
+// NewAggregateSliceOperator preserves finalized columns even past the last
+// group. Aggregate names and types cannot be recovered from collection IDs.
+func NewAggregateSliceOperator(limit, offset int64) *SliceOperator {
+	return &SliceOperator{limit: limit, offset: offset, keepEmptySchema: true}
 }
 
 func (op *SliceOperator) Name() string {
@@ -86,8 +93,8 @@ func (op *SliceOperator) applySlice(result *internalpb.RetrieveResults) (*intern
 	}
 
 	window := op.selectDocWindow(size)
-	if window.start == window.end {
-		return rangeSliceRetrieveResults(result, window.start, window.end)
+	if window.start == window.end && op.keepEmptySchema {
+		return &internalpb.RetrieveResults{FieldsData: typeutil.PrepareResultFieldData(result.GetFieldsData(), 0)}, nil
 	}
 	if window.start == 0 && window.end == size {
 		return result, nil

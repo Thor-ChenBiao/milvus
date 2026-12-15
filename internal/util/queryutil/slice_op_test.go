@@ -214,8 +214,17 @@ func TestSliceOperator_OffsetBeyondLength(t *testing.T) {
 	require.NoError(t, err)
 
 	sliced := outputs[0].(*internalpb.RetrieveResults)
-	// Should return empty when offset > length
 	assert.Nil(t, sliced.GetIds())
+	assert.Empty(t, sliced.GetFieldsData())
+
+	outputs, err = NewAggregateSliceOperator(10, 10).Run(ctx, nil, result)
+	require.NoError(t, err)
+	empty := outputs[0].(*internalpb.RetrieveResults).GetFieldsData()
+	require.Len(t, empty, 1)
+	assert.Equal(t, "value", empty[0].GetFieldName())
+	assert.Equal(t, schemapb.DataType_Int64, empty[0].GetType())
+	assert.NotNil(t, empty[0].GetScalars().GetLongData())
+	assert.Empty(t, empty[0].GetScalars().GetLongData().GetData())
 }
 
 func TestSliceOperator_EmptyInput(t *testing.T) {
