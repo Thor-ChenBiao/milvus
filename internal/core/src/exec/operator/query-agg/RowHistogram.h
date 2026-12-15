@@ -16,7 +16,9 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <deque>
 #include <memory>
 #include <string>
@@ -31,34 +33,41 @@ class Dictionary {
  public:
     uint32_t
     Intern(std::string_view value) {
-        if (!keys.empty() && value == keys[last_]) {
-            return last_;
+        // Consecutive rows may use different labels, but most rows repeat a few.
+        auto& hit =
+            recent_[std::hash<std::string_view>{}(value) % recent_.size()];
+        if (hit.key.data() && hit.key == value) {
+            return hit.code;
         }
         auto it = codes_.find(value);
-        if (it != codes_.end()) {
-            return last_ = it->second;
+        if (it == codes_.end()) {
+            const auto code = static_cast<uint32_t>(keys.size());
+            keys.emplace_back(value);
+            it = codes_.emplace(keys.back(), code).first;
+            bytes += sizeof(std::string) + keys.back().capacity() + 1;
         }
-        last_ = static_cast<uint32_t>(keys.size());
-        keys.emplace_back(value);
-        codes_.emplace(keys.back(), last_);
-        bytes += sizeof(std::string) + keys.back().capacity() + 1;
-        return last_;
+        hit = {it->first, it->second};
+        return hit.code;
     }
 
     std::deque<std::string> keys;
     size_t bytes = 0;
 
  private:
-    uint32_t last_ = 0;
+    struct Lookup {
+        std::string_view key;
+        uint32_t code;
+    };
+    std::array<Lookup, 256> recent_{};
     std::unordered_map<std::string_view, uint32_t> codes_;
 };
 
-// A row's range contains one (code, multiplicity) pair per distinct key.
+// A row's range stores (code, multiplicity) pairs. Split long runs at UINT16_MAX.
 // Never cache the calling query's MVCC or predicate bitmap.
 struct Rows {
     struct Entry {
-        uint32_t code;
-        uint32_t count;
+        uint16_t code;
+        uint16_t count;
     };
     std::deque<std::string> keys;
     std::vector<Entry> entries;
@@ -80,12 +89,12 @@ struct Rows {
     }
 };
 
-// Abandon construction on high cardinality or weak compression. A caller can
-// always restart using a direct scan of just the selected rows.
+// On rejection, only completed rows can be used to resume a direct scan.
 class Builder {
  public:
     static constexpr size_t kMaxBytes = 8U << 20;
     static constexpr size_t kMaxKeys = 4096;
+    static_assert(kMaxKeys <= std::numeric_limits<uint16_t>::max());
 
     explicit Builder(size_t rows) {
         data_.ends.reserve(rows);
@@ -102,12 +111,14 @@ class Builder {
         }
         auto& index = positions_[code];
         if (index < begin_ || index >= data_.entries.size() ||
-            data_.entries[index].code != code) {
+            data_.entries[index].code != code ||
+            data_.entries[index].count ==
+                std::numeric_limits<uint16_t>::max()) {
             if (data_.entries.size() >= (kMaxBytes / 2) / sizeof(Rows::Entry)) {
                 return false;
             }
             index = static_cast<uint32_t>(data_.entries.size());
-            data_.entries.push_back({code, 0});
+            data_.entries.push_back({static_cast<uint16_t>(code), 0});
         }
         ++data_.entries[index].count;
         ++elements_;
@@ -126,6 +137,12 @@ class Builder {
         if (elements_ == 0 || 4ULL * data_.entries.size() > elements_) {
             return nullptr;
         }
+        return TakeCompletedRows();
+    }
+
+    std::shared_ptr<const Rows>
+    TakeCompletedRows() {
+        data_.entries.resize(begin_);
         data_.key_bytes = dict_.bytes;
         data_.keys.swap(dict_.keys);
         return std::make_shared<const Rows>(std::move(data_));

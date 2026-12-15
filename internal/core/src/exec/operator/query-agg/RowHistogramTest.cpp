@@ -84,6 +84,58 @@ TEST(RowHistogram, CompareWithUncompressedCounts) {
     }
 }
 
+TEST(RowHistogram, DenseRowsAndOverflow) {
+    constexpr size_t rows = 180000;
+    Builder b(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            for (const auto* s : {"a", "b", "c", "d", "e"}) {
+                ASSERT_TRUE(b.Add(s));
+            }
+        }
+        ASSERT_TRUE(b.EndRow());
+    }
+    auto h = b.Finish();
+    ASSERT_TRUE(h);
+    ASSERT_LT(h->Bytes(), Builder::kMaxBytes);
+    std::vector<int64_t> counts(5);
+    h->AddRow(rows - 1, counts);
+    EXPECT_EQ(counts, (std::vector<int64_t>{4, 4, 4, 4, 4}));
+
+    Builder big(2);
+    for (int i = 0; i < 150000; ++i) {
+        ASSERT_TRUE(big.Add("same"));
+    }
+    ASSERT_TRUE(big.EndRow());
+    ASSERT_TRUE(big.Add("same"));
+    ASSERT_TRUE(big.EndRow());
+    auto overflow = big.Finish();
+    ASSERT_TRUE(overflow);
+    std::vector<int64_t> total(1);
+    overflow->AddRow(0, total);
+    EXPECT_EQ(total[0], 150000);
+    overflow->AddRow(1, total);
+    EXPECT_EQ(total[0], 150001);
+}
+
+TEST(RowHistogram, RejectedRowIsNotCountedTwice) {
+    Builder b(3);
+    ASSERT_TRUE(b.Add("0"));
+    ASSERT_TRUE(b.EndRow());
+    ASSERT_TRUE(b.EndRow());
+    for (size_t i = 0; i < Builder::kMaxKeys; ++i) {
+        ASSERT_TRUE(b.Add(std::to_string(i)));
+    }
+    ASSERT_FALSE(b.Add("over"));
+    auto prefix = b.TakeCompletedRows();
+    ASSERT_EQ(prefix->ends.size(), 2);
+    ASSERT_EQ(prefix->entries.size(), 1);
+    std::vector<int64_t> counts(prefix->keys.size());
+    prefix->AddRow(0, counts);
+    prefix->AddRow(1, counts);
+    EXPECT_EQ(counts[0], 1);
+}
+
 TEST(RowHistogram, RejectLargeOrUnhelpfulSummaries) {
     Builder empty(2);
     ASSERT_TRUE(empty.EndRow());

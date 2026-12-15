@@ -139,9 +139,9 @@ PhyStructCountNode::GetOutput() {
     histogram::Cache::Key key{
         column, offsets, field_.get(), static_cast<size_t>(rows)};
     auto summary = cache.Find(key);
-    auto scan = [&](bool build, auto&& add, auto&& end_row) {
+    auto scan = [&](int64_t first, bool build, auto&& add, auto&& end_row) {
         auto* op = ctx->get_op_context();
-        for (int64_t first = 0; first < rows;) {
+        while (first < rows) {
             checkCancellation(ctx);
             auto [chunk, pos] = snap->get_chunk_by_offset(field_, first, op);
             const int64_t size = snap->chunk_size(field_, chunk, op);
@@ -192,6 +192,7 @@ PhyStructCountNode::GetOutput() {
         offsets->GetTotalElementCount() >= 16 * rows) {
         histogram::Builder builder(rows);
         if (scan(
+                0,
                 true,
                 [&](std::string_view value) { return builder.Add(value); },
                 [&]() { return builder.EndRow(); })) {
@@ -201,9 +202,17 @@ PhyStructCountNode::GetOutput() {
                 tracer::AddEvent("StructCount: build");
                 static std::atomic_flag logged_build = ATOMIC_FLAG_INIT;
                 if (!logged_build.test_and_set(std::memory_order_relaxed)) {
-                    LOG_INFO("StructCount: first build");
+                    LOG_INFO(
+                        "StructCount: first build rows={} entries={} bytes={}",
+                        rows,
+                        summary->entries.size(),
+                        summary->Bytes());
                 }
             }
+        }
+        if (!summary) {
+            // This prefix belongs to this request only. Never publish a partial segment.
+            summary = builder.TakeCompletedRows();
         }
     } else if (summary) {
         tracer::AddEvent("StructCount: reuse");
@@ -212,17 +221,30 @@ PhyStructCountNode::GetOutput() {
             LOG_INFO("StructCount: first reuse");
         }
     }
+    histogram::Dictionary dict;
+    std::vector<int64_t> counts;
+    int64_t completed = 0;
     if (summary) {
-        std::vector<int64_t> counts(summary->keys.size());
-        for (int64_t i = 0; i < rows; ++i) {
+        completed = static_cast<int64_t>(summary->ends.size());
+        std::vector<int64_t> partial(summary->keys.size());
+        for (int64_t i = 0; i < completed; ++i) {
             if (i % 2048 == 0) {
                 checkCancellation(ctx);
             }
             if (!excluded[i]) {
-                summary->AddRow(i, counts);
+                summary->AddRow(i, partial);
             }
         }
-        return FinishCounts(summary->keys, counts, limit);
+        if (completed == rows) {
+            return FinishCounts(summary->keys, partial, limit);
+        }
+        for (size_t i = 0; i < partial.size(); ++i) {
+            if (partial[i]) {
+                dict.Intern(summary->keys[i]);
+                counts.push_back(partial[i]);
+            }
+        }
+        CheckGroupCount(static_cast<int64_t>(counts.size()), limit);
     }
 
     // Sparse filters or too many distinct labels: count visible values once.
@@ -231,9 +253,8 @@ PhyStructCountNode::GetOutput() {
     if (!logged_scan.test_and_set(std::memory_order_relaxed)) {
         LOG_INFO("StructCount: first scan");
     }
-    histogram::Dictionary dict;
-    std::vector<int64_t> counts;
     scan(
+        completed,
         false,
         [&](std::string_view value) {
             const auto code = dict.Intern(value);
