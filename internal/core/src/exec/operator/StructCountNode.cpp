@@ -247,8 +247,7 @@ PhyStructCountNode::GetOutput() {
         return true;
     };
 
-    const bool candidate = rows <= histogram::Builder::kMaxRows &&
-                           offsets->GetTotalElementCount() >= 16 * rows;
+    const bool candidate = false;
     using Path = histogram::Cache::Path;
     auto collect = [&](int64_t first,
                        int64_t last,
