@@ -251,9 +251,10 @@ func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
 		{Name: "id", FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{Name: "val", FieldID: 101, DataType: schemapb.DataType_Double},
 	}})
-	fields := []string{"var_pop(val)", "avg(val)", "var_pop(val)", "avg(val)"}
-	_, _, _, aggregates, _, err := translateOutputFields(fields, schema, false)
+	fields := []string{"VAR_POP( val )", "AVG(val)", "var_pop(val)", "avg( val )"}
+	_, names, _, aggregates, _, err := translateOutputFields(fields, schema, false)
 	assert.NoError(t, err)
+	assert.ElementsMatch(t, fields, names)
 	assert.Len(t, aggregates, 5)
 	fieldMap, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
 	assert.NoError(t, err)
@@ -261,6 +262,20 @@ func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
 	assert.Equal(t, []int{3, 4}, fieldMap.IndexesAt(1))
 	assert.Equal(t, fieldMap.IndexesAt(0), fieldMap.IndexesAt(2))
 	assert.Equal(t, fieldMap.IndexesAt(1), fieldMap.IndexesAt(3))
+}
+
+func TestAggregateProjectionPreservesFieldCase(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "Val", DataType: schemapb.DataType_Int64})
+	fields := []string{"avg(val)", "AVG(Val)", "Avg ( val )"}
+	_, _, _, aggregates, _, err := translateOutputFields(fields, mustNewSchemaInfo(schema), false)
+	assert.NoError(t, err)
+	assert.Len(t, aggregates, 4)
+	mapping, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
+	assert.NoError(t, err)
+	assert.Equal(t, []int{0, 1}, mapping.IndexesAt(0))
+	assert.Equal(t, []int{2, 3}, mapping.IndexesAt(1))
+	assert.Equal(t, mapping.IndexesAt(0), mapping.IndexesAt(2))
 }
 
 func TestTranslateOutputFields_StructArrayField(t *testing.T) {

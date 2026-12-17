@@ -18,7 +18,6 @@ package orderby
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -105,15 +104,21 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 // Format: ["field1:asc", "field2:desc:nulls_first"] or ["field1", "field2:desc"]
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
-func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema, resultFields ...*schemapb.FieldSchema) ([]*OrderByField, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
 
-	// Build field name to schema map
-	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
+	type sortField struct {
+		*schemapb.FieldSchema
+		isResult bool
+	}
+	fieldNameToSchema := make(map[string]sortField, len(schema.Fields))
 	for _, field := range schema.Fields {
-		fieldNameToSchema[field.Name] = field
+		fieldNameToSchema[field.Name] = sortField{FieldSchema: field}
+	}
+	for _, field := range resultFields {
+		fieldNameToSchema[field.Name] = sortField{FieldSchema: field, isResult: true}
 	}
 
 	result := make([]*OrderByField, 0, len(orderByStrs))
@@ -166,7 +171,10 @@ func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema)
 		}
 
 		// Validate field type is sortable
-		if !IsSortableType(fieldSchema.DataType) {
+		// Only the Proxy sorts finalized aggregate results. Its comparator
+		// also supports TIMESTAMPTZ min/max results.
+		proxyTimestamp := fieldSchema.isResult && fieldSchema.DataType == schemapb.DataType_Timestamptz
+		if !IsSortableType(fieldSchema.DataType) && !proxyTimestamp {
 			return nil, merr.WrapErrParameterInvalidMsg("order_by field '%s' has type %s which is not sortable",
 				fieldName, fieldSchema.DataType.String())
 		}
@@ -221,10 +229,12 @@ func AppendGroupByTieBreakers(orderByFields []*OrderByField, groupByFieldIDs []i
 	}
 
 	completed := append([]*OrderByField(nil), orderByFields...)
+	seen := typeutil.NewSet[int64]()
+	for _, field := range orderByFields {
+		seen.Insert(field.FieldID)
+	}
 	for _, id := range groupByFieldIDs {
-		if slices.ContainsFunc(completed, func(field *OrderByField) bool {
-			return field.FieldID == id
-		}) {
+		if seen.Contain(id) {
 			continue
 		}
 		field := typeutil.GetFieldByID(schema, id)
@@ -232,6 +242,7 @@ func AppendGroupByTieBreakers(orderByFields []*OrderByField, groupByFieldIDs []i
 			return nil, merr.WrapErrServiceInternalMsg("GROUP BY field with ID %d not found in schema", id)
 		}
 		completed = append(completed, NewOrderByField(id, field.GetName(), field.GetDataType()))
+		seen.Insert(id)
 	}
 	return completed, nil
 }

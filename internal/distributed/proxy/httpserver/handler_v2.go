@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -323,10 +324,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(DataBaseCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReqWithProperties{} }, wrapperTraceLog(h.alterDatabase))))
 	// Query
 	dql.POST(EntityCategory+QueryAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
-		return &QueryReqV2{
-			Limit:        max(0, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32()),
-			OutputFields: []string{DefaultOutputFields},
-		}
+		return &QueryReqV2{OutputFields: []string{DefaultOutputFields}}
 	}, wrapperTraceLog(h.query))), true))
 	// Get
 	dql.POST(EntityCategory+GetAction, restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
@@ -1664,11 +1662,22 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 		return nil, err
 	}
 	httpReq := anyReq.(*QueryReqV2)
+	order := strings.Join(httpReq.OrderByFields, ",")
+	groupedAggregateOrder := len(httpReq.GroupByFields) > 0 && dql.HasAggregateOrderBy(order)
+	outputFields := httpReq.OutputFields
+	// Only undo the binder's implicit wildcard for grouped aggregate ordering.
+	// An explicit "*" must still go through GROUP BY validation.
+	if groupedAggregateOrder && len(outputFields) == 1 && outputFields[0] == DefaultOutputFields {
+		body, _ := c.Get(gin.BodyBytesKey)
+		if raw, ok := body.([]byte); ok && !gjson.GetBytes(raw, "outputFields").Exists() {
+			outputFields = nil
+		}
+	}
 	req := &milvuspb.QueryRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		Expr:           httpReq.Filter,
-		OutputFields:   httpReq.OutputFields,
+		OutputFields:   outputFields,
 		PartitionNames: httpReq.PartitionNames,
 		QueryParams:    []*commonpb.KeyValuePair{},
 	}
@@ -1699,15 +1708,16 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	if httpReq.Offset > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	}
-	// Keep the legacy global count(*) behavior: REST never forwards its limit
-	// for a lone count(*). GroupByFields is new, so grouped counts still forward
-	// limit and offset to paginate groups.
+	// Preserve the REST default for omitted or null limits. For grouped
+	// aggregate ordering the Proxy must validate even a zero or negative
+	// explicit limit, since dropping it would request every group.
+	limit := lo.FromPtrOr(httpReq.Limit, paramtable.Get().HTTPCfg.QueryDefaultLimit.GetAsInt32())
 	isLegacyGlobalCount := len(httpReq.GroupByFields) == 0 && matchCountRule(httpReq.OutputFields)
-	if httpReq.Limit > 0 && !isLegacyGlobalCount {
-		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)})
+	if !isLegacyGlobalCount && (limit > 0 || (groupedAggregateOrder && httpReq.Limit != nil)) {
+		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(limit), 10)})
 	}
 	if len(httpReq.OrderByFields) > 0 {
-		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: strings.Join(httpReq.OrderByFields, ",")})
+		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: order})
 	}
 	if len(httpReq.GroupByFields) > 0 {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.GroupByFieldsKey, Value: strings.Join(httpReq.GroupByFields, ",")})

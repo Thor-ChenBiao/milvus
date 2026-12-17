@@ -518,14 +518,14 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		groupByFieldMap[field] = i
 	}
 
-	// Build a map from originalName to all indices (for avg, this will include both sum and count indices)
+	// Map each scalar expression to its state columns, independent of its output spelling.
 	aggFieldMap := make(map[string][]int, len(aggs))
 	scalarIndex := numGroupingKeys
 	for _, agg := range aggs {
 		if _, ok := agg.(*PercentileAggregate); ok {
 			continue
 		}
-		originalName := agg.OriginalName()
+		key := CanonicalExpression(agg.OriginalName())
 		idx := scalarIndex
 		scalarIndex++
 
@@ -541,12 +541,10 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 
 		if partial {
-			// For avg and variance aggregates, all state columns share the same originalName
-			// Add this index to the list for this originalName
-			aggFieldMap[originalName] = append(aggFieldMap[originalName], idx)
+			// All state columns of an average or variance share the same key.
+			aggFieldMap[key] = append(aggFieldMap[key], idx)
 		} else {
-			// For non-avg aggregates, each originalName maps to a single index
-			aggFieldMap[originalName] = []int{idx}
+			aggFieldMap[key] = []int{idx}
 		}
 	}
 
@@ -579,7 +577,7 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		if idx, exist := groupByFieldMap[outputField]; exist {
 			// Group by field maps to a single index
 			userOriginalOutputFieldIdxes[i] = []int{idx}
-		} else if indices, exist := aggFieldMap[outputField]; exist {
+		} else if indices, exist := aggFieldMap[CanonicalExpression(outputField)]; exist {
 			// Aggregate field may map to multiple indices (for avg: sum and count)
 			userOriginalOutputFieldIdxes[i] = indices
 		} else {
@@ -615,30 +613,67 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 // from sum and count, a variance function from count and m2, and any other
 // field from its single column.
 func (aggMap *AggregationFieldMap) Finalize(cols []*schemapb.FieldData) ([]*schemapb.FieldData, error) {
-	out := make([]*schemapb.FieldData, aggMap.Count())
-	for i, idxs := range aggMap.userOriginalOutputFieldIdxes {
-		name := aggMap.userOriginalOutputFields[i]
-		_, op, _ := MatchAggregationExpression(name)
-		variance := op == kVarPop || op == kVarSamp || op == kStddevPop || op == kStddevSamp
-		var fd *schemapb.FieldData
-		var err error
-		switch {
-		case op == kAvg && len(idxs) == 2:
-			fd, err = ComputeAvgFromSumAndCount(cols[idxs[0]], cols[idxs[1]])
-		case variance && len(idxs) == 3:
-			fd, err = ComputeVarianceFromCountAndM2(op, cols[idxs[1]], cols[idxs[2]])
-		case op != kAvg && !variance && len(idxs) == 1:
-			fd = cols[idxs[0]]
-		default:
-			err = merr.WrapErrServiceInternalMsg("output field %s has %d state columns", name, len(idxs))
+	return aggMap.Project(aggMap.Count(), func(i int) (*schemapb.FieldData, error) {
+		return aggMap.FinalizeAt(cols, i)
+	})
+}
+
+// Project computes each visible result once. Each logical aggregate owns a
+// distinct range of state slots, even when several functions use the same
+// input field. Repeated outputs refer to the same first slot.
+func (aggMap *AggregationFieldMap) Project(visible int, compute func(int) (*schemapb.FieldData, error)) ([]*schemapb.FieldData, error) {
+	out := make([]*schemapb.FieldData, visible)
+	computed := make(map[int]*schemapb.FieldData)
+	renamed := make(map[string]*schemapb.FieldData)
+	for i := range out {
+		slot := aggMap.IndexAt(i)
+		fd := computed[slot]
+		if fd == nil {
+			var err error
+			fd, err = compute(i)
+			if err != nil {
+				return nil, err
+			}
+			computed[slot] = fd
 		}
-		if err != nil {
-			return nil, merr.Wrapf(err, "failed to finalize output field %s", name)
+		if name := aggMap.NameAt(i); name != fd.GetFieldName() {
+			// Copy only the metadata, once per alternate spelling.
+			if renamed[name] == nil {
+				alias := typeutil.CopyFieldDataMetadata([]*schemapb.FieldData{fd})[0]
+				alias.FieldName = name
+				renamed[name] = alias
+			}
+			fd = renamed[name]
 		}
-		fd.FieldName = name
 		out[i] = fd
 	}
 	return out, nil
+}
+
+// FinalizeAt computes one logical output from its physical state columns.
+// Grouped ORDER BY needs only the sort keys until the page is known.
+func (aggMap *AggregationFieldMap) FinalizeAt(cols []*schemapb.FieldData, i int) (*schemapb.FieldData, error) {
+	idxs := aggMap.userOriginalOutputFieldIdxes[i]
+	name := aggMap.userOriginalOutputFields[i]
+	_, op, _ := MatchAggregationExpression(name)
+	variance := op == kVarPop || op == kVarSamp || op == kStddevPop || op == kStddevSamp
+	var fd *schemapb.FieldData
+	var err error
+	switch {
+	case op == kAvg && len(idxs) == 2:
+		fd, err = ComputeAvgFromSumAndCount(cols[idxs[0]], cols[idxs[1]])
+	case variance && len(idxs) == 3:
+		fd, err = ComputeVarianceFromCountAndM2(op, cols[idxs[1]], cols[idxs[2]])
+	case op != kAvg && !variance && len(idxs) == 1:
+		fd = cols[idxs[0]]
+	default:
+		err = merr.WrapErrServiceInternalMsg("output field %s has %d state columns", name, len(idxs))
+	}
+	if err != nil {
+		return nil, merr.Wrapf(err, "failed to finalize output field %s", name)
+	}
+	fd.FieldName = name
+	return fd, nil
 }
 
 // ComputeAvgFromSumAndCount computes average from sum and count field data.

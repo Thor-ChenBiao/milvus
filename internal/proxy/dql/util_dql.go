@@ -19,7 +19,6 @@ package dql
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -169,6 +168,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
 	aggregates := make([]agg.AggregateBase, 0)
+	seenAggregates := make(map[[2]string]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -234,10 +234,14 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				continue
 			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				if userOutputFieldsMap[outputFieldName] {
-					// A repeated expression reuses the aggregates planned for its first occurrence.
+				// Keep each output spelling, but plan one set of states per
+				// normalized function and case-sensitive field name.
+				userOutputFieldsMap[outputFieldName] = true
+				key := [2]string{aggregateName, aggFieldName}
+				if seenAggregates[key] {
 					continue
 				}
+				seenAggregates[key] = true
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
 					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
 					if aggErr != nil {
@@ -260,7 +264,6 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				} else {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
-				userOutputFieldsMap[outputFieldName] = true
 				continue
 			}
 
@@ -483,9 +486,18 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
 	// may already include them, and aggregates can also have a zero field ID.
+	var seen typeutil.Set[string]
 	for _, field := range fieldsData {
-		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
-			outputFields = append(outputFields, field.GetFieldName())
+		if field.GetFieldId() != 0 {
+			continue
+		}
+		if seen == nil {
+			seen = typeutil.NewSet(outputFields...)
+		}
+		name := field.GetFieldName()
+		if !seen.Contain(name) {
+			outputFields = append(outputFields, name)
+			seen.Insert(name)
 		}
 	}
 	results.FieldsData = fieldsData
