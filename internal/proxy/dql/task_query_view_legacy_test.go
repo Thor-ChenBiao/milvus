@@ -1227,6 +1227,49 @@ func TestQueryTaskGroupCountOrderOutputQuota(t *testing.T) {
 	}
 }
 
+func TestGroupedExtremaStreamPage(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "score", DataType: schemapb.DataType_Float})
+	legacy := &fakeLegacyQueryClient{}
+	task := newQueryViewQueryTask(t, legacy, 3)
+	task.ctx = t.Context()
+	task.schema = mustNewSchemaInfo(schema)
+	task.request.OutputFields = []string{"val", "max(score)"}
+	task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{"max(score):desc"}, limit: 2, offset: 1}
+	require.NoError(t, task.createPlan(t.Context()))
+
+	worker := func(keys []int64, scores []float32) queryreducestream.ReduceStream {
+		chunk := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: int64(len(keys)), FieldsData: []*schemapb.FieldData{
+			makeTestInt64Field(101, "val", keys), makeTestFloatField(102, "score", scores),
+		}}
+		return &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: chunk}}}
+	}
+	shard := func(children ...queryreducestream.ReduceStream) queryreducestream.ReduceStream {
+		stream, err := queryreducestream.NewShardReduceStream(task.RetrieveRequest, schema, children, 1)
+		require.NoError(t, err)
+		return stream
+	}
+	// Key 5 loses on the first shard and wins globally. Keys 1, 2 and 3 tie at the page boundary.
+	shards := []queryreducestream.ReduceStream{
+		shard(worker([]int64{3, 2}, []float32{8, 8}), worker([]int64{4, 5}, []float32{7, 1})),
+		shard(worker([]int64{1, 5}, []float32{8, 9}), worker([]int64{6, 2}, []float32{2, 6})),
+	}
+	stream, err := queryreducestream.NewReduceStream(task.RetrieveRequest, schema, shards, 1<<20)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stream.Close()) })
+	legacy.queryResult = &queryclient.LegacyQueryResult{Stream: stream}
+	require.NoError(t, task.Execute(t.Context()))
+	merged := task.resultBuf.Collect()
+	require.Len(t, merged, 1)
+	require.Equal(t, 3, queryutil.GetRowCount(merged[0]))
+	require.EqualValues(t, 8, merged[0].GetAllRetrieveCount())
+	require.NoError(t, task.PostExecute(t.Context()))
+	fields := task.Result().GetFieldsData()
+	require.Len(t, fields, 2)
+	require.Equal(t, []int64{1, 2}, fields[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []float32{8, 8}, fields[1].GetScalars().GetFloatData().GetData())
+}
+
 func TestGroupedAggregateOrderDefaultProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

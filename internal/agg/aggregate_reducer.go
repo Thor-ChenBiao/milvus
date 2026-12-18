@@ -317,7 +317,11 @@ func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*Part
 		return reducer.reducePercentile(ctx, results, nil)
 	}
 	if len(results) == 1 {
-		return results[0], nil
+		// A worker that did not understand the hint can return more than K groups.
+		k := reducer.extremaLimit()
+		if k == 0 || int64(len(results[0].fieldDatas[0].GetScalars().GetLongData().GetData())) <= k {
+			return results[0], nil
+		}
 	}
 	if len(reducer.groupByFieldIds) > 0 {
 		buffer := reducer.NewBuffer()
@@ -377,6 +381,7 @@ func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*Part
 // GroupAggBuffer retains one grouped accumulation independently of the reducer.
 type GroupAggBuffer struct {
 	reducer          *GroupAggReducer      // Aggregation definitions and group limit for this buffer.
+	extrema          *extremaTopK          // Mutually exclusive with the full group table.
 	hashValsMap      map[uint64]*Bucket    // Accumulated group values and aggregate state by hash.
 	firstFieldData   []*schemapb.FieldData // Empty output column templates from the first partial.
 	totalGroupCount  int64                 // Number of distinct groups accumulated.
@@ -384,8 +389,22 @@ type GroupAggBuffer struct {
 	limitReached     bool                  // Whether the configured group limit has been reached.
 }
 
+func (reducer *GroupAggReducer) extremaLimit() int64 {
+	if len(reducer.aggregates) != 1 {
+		return 0
+	}
+	k := reducer.aggregates[0].GetExtremaTopk()
+	if !CanBoundExtrema(reducer.schema, reducer.groupByFieldIds, reducer.aggregates, k) {
+		return 0
+	}
+	return k
+}
+
 // NewBuffer creates a grouped output Buffer for one merge or ReduceStream.
 func (reducer *GroupAggReducer) NewBuffer() *GroupAggBuffer {
+	if reducer.extremaLimit() > 0 {
+		return &GroupAggBuffer{reducer: reducer, extrema: newExtremaTopK(reducer.aggregates[0])}
+	}
 	return &GroupAggBuffer{reducer: reducer, hashValsMap: make(map[uint64]*Bucket)}
 }
 
@@ -411,6 +430,19 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 		return nil
 	}
 	results = values
+	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty partials were filtered above
+	outputColumnCount := len(firstFieldData)
+	if buffer.firstFieldData == nil {
+		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
+	}
+	if buffer.extrema != nil {
+		for _, result := range results {
+			if err := buffer.extrema.merge(result.fieldDatas); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	aggs := make([]AggregateBase, len(buffer.reducer.aggregates))
 	for idx, aggPb := range buffer.reducer.aggregates {
@@ -422,11 +454,6 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 	}
 
 	numGroupingKeys := len(buffer.reducer.groupByFieldIds)
-	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty partials were filtered above
-	outputColumnCount := len(firstFieldData)
-	if buffer.firstFieldData == nil {
-		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
-	}
 	hashers := make([]FieldAccessor, numGroupingKeys)
 	accumulators := make([]FieldAccessor, len(buffer.reducer.aggregates))
 	for idx, fieldData := range firstFieldData {
@@ -528,6 +555,9 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 func (buffer *GroupAggBuffer) Result() (*PartialAggregationResult, error) {
 	if buffer.firstFieldData == nil {
 		return newPartialAggregationResult(nil, buffer.allRetrieveCount), nil
+	}
+	if buffer.extrema != nil {
+		return buffer.extrema.result(buffer.firstFieldData, buffer.allRetrieveCount)
 	}
 	reducedResult := newPartialAggregationResult(nil, buffer.allRetrieveCount)
 	reducedResult.fieldDatas = typeutil.PrepareResultFieldData(buffer.firstFieldData, buffer.totalGroupCount)

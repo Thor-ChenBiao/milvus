@@ -648,7 +648,7 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	aggregates := t.userAggregates
 	if t.aggregateOrder != nil {
 		// Final aggregate values can change order when shards are merged.
-		// No segment or intermediate reducer may apply the client ordering or limit.
+		// Keep the ordinary row limit unbounded even for workers that ignore hints.
 		t.OrderByFields = nil
 		t.Limit = typeutil.Unlimited
 		hidden := t.aggregateOrder.fields[t.aggregateOrder.visible:]
@@ -670,6 +670,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	t.Aggregates = agg.AggregatesToPB(aggregates)
 	t.plan.GetQuery().Aggregates = t.Aggregates
 	t.plan.GetQuery().OrderByFields = t.OrderByFields
+	if t.aggregateOrder != nil && t.queryParams.limit > 0 {
+		t.aggregateOrder.hintExtrema(schema.CollectionSchema, t.plan.GetQuery(), t.queryParams.offset+t.queryParams.limit)
+	}
 	if agg.HasPercentile(t.Aggregates) {
 		if t.aggregateOrder != nil {
 			return merr.WrapErrParameterInvalidMsg("ORDER BY on aggregate expressions does not support percentile aggregates")

@@ -48,6 +48,46 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestGroupedExtremaHint(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		order  []string
+		output []string
+		limit  int64
+		want   int64
+	}{
+		{"hidden max", []string{"max(score):desc"}, nil, 21, 2520},
+		{"explicit tie", []string{"min(score):asc", "val:asc"}, []string{"val", "min(score)"}, 21, 2520},
+		{"reverse", []string{"max(score):asc"}, nil, 21, 0},
+		{"descending tie", []string{"max(score):desc", "val:desc"}, nil, 21, 0},
+		{"group key first", []string{"val:asc", "max(score):desc"}, nil, 21, 0},
+		{"other measure", []string{"max(score):desc"}, []string{"val", "count(*)"}, 21, 0},
+		{"unbounded", []string{"min(score):asc"}, nil, -1, 0},
+		{"additive", []string{"sum(score):desc"}, nil, 21, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{}, 1)
+			task.ctx = t.Context()
+			schema := testSchema()
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "score", DataType: schemapb.DataType_Float})
+			task.schema = mustNewSchemaInfo(schema)
+			task.request.OutputFields = tc.output
+			task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: tc.order, limit: tc.limit}
+			if tc.limit > 0 {
+				task.queryParams.offset = 2499
+			}
+			require.NoError(t, task.createPlan(t.Context()))
+			require.Equal(t, int64(-1), task.Limit)
+			require.Empty(t, task.OrderByFields)
+			require.NotEmpty(t, task.Aggregates)
+			for i, op := range task.Aggregates {
+				require.Equal(t, tc.want, op.GetExtremaTopk())
+				require.Equal(t, tc.want, task.plan.GetQuery().GetAggregates()[i].GetExtremaTopk())
+			}
+		})
+	}
+}
+
 func TestGroupedAggregateOrderProjectsOnlySelectedRows(t *testing.T) {
 	// A repeated AVG has one pair of physical states. Sort by a hidden count,
 	// then verify the page retains the requested columns without copying AVG.

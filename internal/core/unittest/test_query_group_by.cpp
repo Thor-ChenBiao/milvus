@@ -247,6 +247,50 @@ CreateElementLevelQuerySegment(SchemaPtr schema,
 
 }  // namespace
 
+TEST_P(QueryAggTest, ExtremaTopKOnNonPrimaryKey) {
+    proto::plan::PlanNode node;
+    auto* query = node.mutable_query();
+    query->set_limit(-1);
+    query->add_group_by_field_ids(field_map_.at(int64_field).get());
+    auto* op = query->add_aggregates();
+    op->set_op(proto::plan::max);
+    op->set_field_id(field_map_.at(float_field).get());
+
+    auto run = [&](int64_t k) {
+        op->set_extrema_topk(k);
+        auto plan =
+            milvus::query::ProtoParser(schema_).CreateRetrievePlan(node);
+        return segment_->Retrieve(
+            nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    };
+    const auto all = run(0);
+    const auto page = run(2);
+    ASSERT_EQ(all->fields_data_size(), 2);
+    ASSERT_EQ(page->fields_data_size(), 2);
+    const auto& keys = all->fields_data(0).scalars().long_data().data();
+    const auto& scores = all->fields_data(1).scalars().float_data().data();
+    const auto& selected = page->fields_data(0).scalars().long_data().data();
+    ASSERT_GT(keys.size(), 2);
+    if (GetParam()) {
+        // A nullable key or score must keep the ordinary grouping plan.
+        EXPECT_EQ(selected.size(), keys.size());
+        return;
+    }
+    ASSERT_EQ(keys.size(), scores.size());
+    std::vector<std::pair<float, int64_t>> ranked;
+    for (int i = 0; i < keys.size(); ++i) {
+        ranked.emplace_back(-scores[i], keys[i]);
+    }
+    std::sort(ranked.begin(), ranked.end());
+    const auto& values = page->fields_data(1).scalars().float_data().data();
+    ASSERT_EQ(selected.size(), 2);
+    ASSERT_EQ(values.size(), 2);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(selected[i], ranked[i].second);
+        EXPECT_EQ(values[i], -ranked[i].first);
+    }
+}
+
 TEST_P(QueryAggTest, GroupFixedLengthType) {
     std::vector<milvus::plan::PlanNodePtr> sources;
     auto nullable = GetParam();

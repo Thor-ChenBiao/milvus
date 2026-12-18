@@ -144,6 +144,22 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 	return plan, nil
 }
 
+// Only a single extremum with its best value first has a local witness.
+// The same ascending key must resolve ties at every level.
+func (o *groupedAggregateOrder) hintExtrema(schema *schemapb.CollectionSchema, q *planpb.QueryPlanNode, k int64) {
+	if len(o.order) != 2 || !agg.CanBoundExtrema(schema, q.GroupByFieldIds, q.Aggregates, k) {
+		return
+	}
+	metric, key := o.order[0], o.order[1]
+	if metric.FieldID >= 0 || !key.Ascending || key.FieldID != q.GroupByFieldIds[0] {
+		return
+	}
+	op := q.Aggregates[0]
+	if (op.Op == planpb.AggregateOp_max && !metric.Ascending) || (op.Op == planpb.AggregateOp_min && metric.Ascending) {
+		op.ExtremaTopk = k
+	}
+}
+
 func (o *groupedAggregateOrder) pipeline(schema *schemapb.CollectionSchema, groupIDs []int64, aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap, limit, offset int64,
 ) *QueryPipeline {
