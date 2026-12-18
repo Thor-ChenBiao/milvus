@@ -24,12 +24,25 @@
 namespace milvus {
 namespace exec {
 class QueryContext;
+class StructScan;
+
+std::shared_ptr<Operator>
+TryFuseStruct(int32_t id,
+              DriverContext* ctx,
+              const std::vector<std::shared_ptr<const plan::PlanNode>>& nodes,
+              size_t& index);
+
+struct StructProjection {
+    std::shared_ptr<const StructScan> scan;
+    bool extrema_only{false};
+};
 
 class PhyProjectNode : public Operator {
  public:
     PhyProjectNode(int32_t operator_id,
                    DriverContext* ctx,
-                   const std::shared_ptr<const plan::ProjectNode>& projectNode);
+                   const std::shared_ptr<const plan::ProjectNode>& projectNode,
+                   StructProjection projection = {});
 
     bool
     IsFilter() const override {
@@ -66,6 +79,13 @@ class PhyProjectNode : public Operator {
     RowVectorPtr
     ProjectElements(const TargetBitmapView& mask);
 
+    template <typename T>
+    ColumnVectorPtr
+    ProjectSelected(const TargetBitmapView& excluded,
+                    DataType type,
+                    std::vector<ElementRun>& runs);
+
+    const StructProjection projection_;
     std::optional<FieldId> element_field_;
     ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;

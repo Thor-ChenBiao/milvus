@@ -23,6 +23,7 @@
 #include "common/ArrayValue.h"
 #include "common/Schema.h"
 #include "exec/QueryContext.h"
+#include "exec/StructScan.h"
 #include "exec/expression/Utils.h"
 #include "segcore/Utils.h"
 
@@ -151,6 +152,91 @@ ReadElements(QueryContext* ctx,
 
 }  // namespace
 
+// MIN and MAX can consume per-row extrema. For non-idempotent aggregates
+// preserve the exact element order and batch boundaries of ProjectElements.
+template <typename T>
+ColumnVectorPtr
+PhyProjectNode::ProjectSelected(const TargetBitmapView& excluded,
+                                DataType type,
+                                std::vector<ElementRun>& runs) {
+    std::vector<T> output;
+    output.reserve(kBatchElements);
+    const bool grouped = fields_to_project_.size() > 1;
+    auto emit = [&](const element::Extrema<T>& state) {
+        if (!state.found) {
+            return;
+        }
+        if (state.low > state.high) {
+            output.push_back(std::numeric_limits<T>::quiet_NaN());
+        } else {
+            output.push_back(state.low);
+            output.push_back(state.high);
+        }
+    };
+    element::Extrema<T> global;
+    const int64_t rows = query_context_->get_active_count();
+    const auto start = cursor_;
+    cursor_ = {rows, 0};
+    checkCancellation(query_context_);
+    projection_.scan->Visit(
+        op_context_,
+        start.row,
+        rows,
+        [&](int64_t row, const StructScan::Row& values) {
+            if ((row & 4095) == 0) {
+                checkCancellation(query_context_);
+            }
+            if (excluded[row]) {
+                return true;
+            }
+            const auto before = output.size();
+            int pos = row == start.row ? start.index : 0;
+            if (projection_.extrema_only) {
+                if (!grouped) {
+                    values.Reduce(global);
+                    return true;
+                }
+                element::Extrema<T> state;
+                values.Reduce(state);
+                emit(state);
+                pos = values.length;
+            } else {
+                auto* data = static_cast<const char*>(values.arrays[0]->data());
+                while (pos < values.length && output.size() < kBatchElements) {
+                    const int n = std::min(
+                        {element::kBlock,
+                         values.length - pos,
+                         kBatchElements - static_cast<int>(output.size())});
+                    element::ForSelected(values.Select(pos, n), [&](int i) {
+                        output.push_back(
+                            element::LoadOne<T>(data + sizeof(T) * (pos + i)));
+                    });
+                    pos += n;
+                }
+            }
+            if (grouped && output.size() != before) {
+                runs.push_back(
+                    {row, 0, static_cast<int32_t>(output.size() - before)});
+            }
+            if (output.size() + (projection_.extrema_only ? 1 : 0) >=
+                kBatchElements) {
+                cursor_ = pos == values.length ? ElementCursor{row + 1, 0}
+                                               : ElementCursor{row, pos};
+                return false;
+            }
+            return true;
+        });
+    emit(global);
+    if (output.empty()) {
+        return nullptr;
+    }
+    auto column = std::make_shared<ColumnVector>(type, output.size());
+    for (size_t i = 0; i < output.size(); ++i) {
+        column->template SetValueAt<T>(i, output[i]);
+    }
+    return column;
+}
+
 RowVectorPtr
 PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
     const auto schema = query_context_->get_schema_snapshot();
@@ -170,10 +256,21 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
                    mask.size() == static_cast<size_t>(bits),
                "invalid selection for StructArray projection");
     std::vector<ElementRun> runs;
-    const auto count =
-        cursor_.Next(*offsets, mask, filtered, rows, kBatchElements, runs, [&] {
-            checkCancellation(query_context_);
-        });
+    ColumnVectorPtr selected;
+    int64_t count = 0;
+    if (projection_.scan) {
+        AssertInfo(!filtered, "expected a document selection");
+        const auto type = (*schema)[id].get_element_type();
+        selected = type == DataType::FLOAT
+                       ? ProjectSelected<float>(mask, type, runs)
+                       : ProjectSelected<double>(mask, type, runs);
+        count = selected ? selected->size() : 0;
+    } else {
+        count = cursor_.Next(
+            *offsets, mask, filtered, rows, kBatchElements, runs, [&] {
+                checkCancellation(query_context_);
+            });
+    }
     is_finished_ = cursor_.row == rows;
     if (count == 0) {
         return nullptr;
@@ -185,7 +282,9 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
         const auto& field = (*schema)[fid];
         if (auto name = GetStructNameForArrayField(field)) {
             AssertInfo(name == parent, "cannot combine unrelated StructArrays");
-            columns.push_back(ReadElements(query_context_, field, runs, count));
+            columns.push_back(
+                selected ? selected
+                         : ReadElements(query_context_, field, runs, count));
         } else {
             if (parents.empty()) {
                 parents.reserve(count);

@@ -26,6 +26,7 @@
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "exec/StructScan.h"
 #include "exec/expression/EvalCtx.h"
 #include "folly/FBVector.h"
 
@@ -244,6 +245,17 @@ DispatchMatchProcessing(bool use_offset_input,
 }
 
 void
+PhyMatchFilterExpr::SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) {
+    segment_chunk_reader_.SetSnapshot(snapshot);
+    if (expr_->get_match_type() == MatchType::MatchAny) {
+        scan_ = StructScan::TryCreate(snapshot,
+                                      segment_,
+                                      expr_->get_struct_name(),
+                                      expr_->inputs().front());
+    }
+}
+
+void
 PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     tracer::AutoSpan span("PhyMatchFilterExpr::Eval", tracer::GetRootSpan());
 
@@ -314,6 +326,28 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
     }
     const bool use_offsets = has_offset_input_ || sparse_batch;
+    if (scan_ && !use_offsets) {
+        inputs_[0]->WaitPrefetch();
+        TargetBitmap hits(batch_rows, false);
+        scan_->Visit(op_ctx_,
+                     current_pos_,
+                     current_pos_ + batch_rows,
+                     [&](int64_t row, const StructScan::Row& values) {
+                         const auto i = row - current_pos_;
+                         if (!has_candidates || candidates[i]) {
+                             hits[i] = values.Any();
+                         }
+                         return true;
+                     });
+        inputs_[0]->AdvanceSequentialBatch();
+        auto output = std::make_shared<ColumnVector>(
+            std::move(hits), TargetBitmap(batch_rows, true));
+        ApplyStructRowValidity(
+            output.get(), field_meta.get_id(), input, batch_rows);
+        current_pos_ += batch_rows;
+        result = std::move(output);
+        return;
+    }
     const bool select_rows = has_candidates && use_offsets;
     OffsetVector selected_rows;
     OffsetVector output_positions;

@@ -20,14 +20,17 @@
 #include "plan/StructExtremaNode.h"
 
 namespace milvus::exec {
+class StructScan;
 class PhyStructExtremaNode final : public Operator {
  public:
     PhyStructExtremaNode(int32_t id,
                          DriverContext* ctx,
-                         std::shared_ptr<const plan::StructExtremaNode> node)
+                         std::shared_ptr<const plan::StructExtremaNode> node,
+                         std::shared_ptr<const StructScan> scan = nullptr)
         : Operator(
               ctx, node->output_type(), id, node->id(), "StructExtremaTopK"),
-          node_(std::move(node)) {
+          node_(std::move(node)),
+          scan_(std::move(scan)) {
     }
 
     void
@@ -59,6 +62,7 @@ class PhyStructExtremaNode final : public Operator {
 
  private:
     std::shared_ptr<const plan::StructExtremaNode> node_;
+    std::shared_ptr<const StructScan> scan_;
     bool finished_{false};
 };
 }  // namespace milvus::exec

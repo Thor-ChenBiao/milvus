@@ -28,6 +28,7 @@
 #include "common/Schema.h"
 #include "common/StructElementOffsets.h"
 #include "exec/QueryContext.h"
+#include "exec/StructScan.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/query-agg/FilteredExtremum.h"
 #include "segcore/Utils.h"
@@ -95,13 +96,15 @@ template <typename T, bool Maximum>
 RowVectorPtr
 RankElements(QueryContext* ctx,
              const plan::StructExtremaNode& node,
+             const StructScan* scan,
              const TargetBitmapView& excluded,
              DataType type) {
     auto snap = ctx->get_read_snapshot();
     const auto* seg = ctx->get_segment();
     auto* op = ctx->get_op_context();
-    auto offsets = node.range_ ? ctx->get_struct_element_offsets(node.value_)
-                               : ctx->get_struct_element_offsets();
+    auto offsets = (node.range_ || scan)
+                       ? ctx->get_struct_element_offsets(node.value_)
+                       : ctx->get_struct_element_offsets();
     std::optional<FilteredExtremum<T, Maximum>> fused;
     if (node.range_) {
         fused.emplace(*node.range_);
@@ -135,6 +138,26 @@ RankElements(QueryContext* ctx,
                                            valid,
                                            snap);
         const auto* ids = static_cast<const int64_t*>(keys->Data());
+
+        if (scan) {
+            scan->Visit(op,
+                        first,
+                        first + n,
+                        [&](int64_t row, const StructScan::Row& values) {
+                            if (!excluded[row]) {
+                                element::Extrema<T> state;
+                                values.Reduce(state);
+                                if (state.found) {
+                                    best.Offer(
+                                        ids[row - first],
+                                        Maximum ? state.high : state.low);
+                                }
+                            }
+                            return true;
+                        });
+            first += n;
+            continue;
+        }
 
         auto consume = [&](const ArrayView* arrays, ValidityView validity) {
             for (int64_t r = 0; r < n; ++r) {
@@ -212,7 +235,8 @@ PhyStructExtremaNode::GetOutput() {
     }
     finished_ = true;
     auto* ctx = operator_context_->get_exec_context()->get_query_context();
-    if (!node_->range_ && !ctx->bitset_is_element_level()) {
+    const bool documents = node_->range_ || scan_;
+    if (!documents && !ctx->bitset_is_element_level()) {
         // ElementFilterBitsNode emits a document mask for all-empty arrays.
         AssertInfo(ctx->get_active_element_count() == 0,
                    "expected element bitmap");
@@ -220,21 +244,23 @@ PhyStructExtremaNode::GetOutput() {
     }
     auto input = GetColumnVector(input_);
     TargetBitmapView mask(input->GetRawData(), input->size());
-    const auto bits = node_->range_ ? ctx->get_active_count()
-                                    : ctx->get_active_element_count();
-    AssertInfo((!node_->range_ || !ctx->bitset_is_element_level()) &&
-                   bits >= 0 && mask.size() == static_cast<size_t>(bits),
+    const auto bits =
+        documents ? ctx->get_active_count() : ctx->get_active_element_count();
+    AssertInfo((!documents || !ctx->bitset_is_element_level()) && bits >= 0 &&
+                   mask.size() == static_cast<size_t>(bits),
                "invalid ordered extrema selection");
     auto type = (*ctx->get_schema_snapshot())[node_->value_].get_element_type();
     if (type == DataType::FLOAT) {
-        return node_->maximum_
-                   ? RankElements<float, true>(ctx, *node_, mask, type)
-                   : RankElements<float, false>(ctx, *node_, mask, type);
+        return node_->maximum_ ? RankElements<float, true>(
+                                     ctx, *node_, scan_.get(), mask, type)
+                               : RankElements<float, false>(
+                                     ctx, *node_, scan_.get(), mask, type);
     }
     AssertInfo(type == DataType::DOUBLE, "expected floating point element");
-    return node_->maximum_
-               ? RankElements<double, true>(ctx, *node_, mask, type)
-               : RankElements<double, false>(ctx, *node_, mask, type);
+    return node_->maximum_ ? RankElements<double, true>(
+                                 ctx, *node_, scan_.get(), mask, type)
+                           : RankElements<double, false>(
+                                 ctx, *node_, scan_.get(), mask, type);
 }
 
 }  // namespace milvus::exec

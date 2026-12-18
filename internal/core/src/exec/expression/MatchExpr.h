@@ -29,6 +29,7 @@
 namespace milvus {
 namespace exec {
 
+class StructScan;
 class PhyMatchFilterExpr : public Expr {
  public:
     PhyMatchFilterExpr(
@@ -80,9 +81,7 @@ class PhyMatchFilterExpr : public Expr {
     }
 
     void
-    SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
-        segment_chunk_reader_.SetSnapshot(snapshot);
-    }
+    SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override;
 
     std::optional<milvus::expr::ColumnInfo>
     GetColumnInfo() const override {
@@ -108,6 +107,7 @@ class PhyMatchFilterExpr : public Expr {
     // SegmentChunkReader::SetSnapshot); falls back to per-call segment access
     // for growing segments / non-pinned paths.
     segcore::SegmentChunkReader segment_chunk_reader_;
+    std::shared_ptr<const StructScan> scan_;
     int64_t active_count_;
     int64_t current_pos_{0};
     int64_t batch_size_;
