@@ -45,6 +45,15 @@ func MatchAggregationExpression(expression string) (bool, string, string) {
 	return false, "", ""
 }
 
+// CanonicalExpression normalizes the function name and spacing while
+// preserving the case of the input field. Group keys pass through unchanged.
+func CanonicalExpression(name string) string {
+	if ok, op, arg := MatchAggregationExpression(name); ok {
+		return op + "(" + arg + ")"
+	}
+	return name
+}
+
 type AggregateBase interface {
 	Name() string
 	Update(target *FieldValue, new *FieldValue) error
