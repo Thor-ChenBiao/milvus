@@ -88,6 +88,13 @@ CheckMasks() {
     }
 }
 
+TEST(ElementMaskTest, SparseParentsCanStillContainManyElements) {
+    EXPECT_TRUE(PreferGather(4, 512, 1024, 4096));
+    EXPECT_FALSE(PreferGather(4, 512, 1024, 524288));
+    EXPECT_FALSE(PreferGather(512, 512, 1024, 4096));
+    EXPECT_TRUE(PreferGather(0, 512, 1024, 524288));
+}
+
 TEST(ElementMaskTest, UnalignedBoundsAndExtrema) {
     CheckMasks<float>();
     CheckMasks<double>();

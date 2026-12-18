@@ -332,6 +332,7 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         scan_->Visit(op_ctx_,
                      current_pos_,
                      current_pos_ + batch_rows,
+                     nullptr,
                      [&](int64_t row, const StructScan::Row& values) {
                          const auto i = row - current_pos_;
                          if (!has_candidates || candidates[i]) {

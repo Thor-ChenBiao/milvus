@@ -30,6 +30,17 @@ namespace milvus::exec::element {
 // Masks never outlive this small block of sibling elements.
 constexpr int kBlock = 64;
 
+// Approximate the cost of gathering selected elements versus visiting every
+// parent. This is only a choice of physical access path, never a row limit.
+inline bool
+PreferGather(int64_t selected_rows,
+             int64_t rows,
+             int64_t array_count,
+             int64_t element_count) {
+    return static_cast<double>(selected_rows) * element_count <
+           static_cast<double>(rows) * array_count;
+}
+
 inline uint64_t
 LowBits(int count) {
     return count == kBlock ? ~uint64_t{0} : (uint64_t{1} << count) - 1;

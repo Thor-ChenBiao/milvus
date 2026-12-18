@@ -53,7 +53,8 @@ StructScan::TryCreate(const segcore::SegmentReadSnapshot* snapshot,
         }
         scan->fields_.push_back(*value);
     }
-    if (predicate && !scan->Bind(*predicate, parent, segment)) {
+    if (predicate &&
+        !scan->Bind(predicate, value.has_value(), parent, segment)) {
         return nullptr;
     }
     // Apply SIMD comparisons before visiting variable-width strings.
@@ -72,19 +73,23 @@ StructScan::TryCreate(const segcore::SegmentReadSnapshot* snapshot,
 }
 
 bool
-StructScan::Bind(const expr::ITypeExpr& predicate,
+StructScan::Bind(const expr::TypedExprPtr& predicate,
+                 bool aggregate,
                  const std::string& parent,
                  const segcore::SegmentInternalInterface* segment) {
     namespace pb = proto::plan;
-    if (auto* both = dynamic_cast<const expr::LogicalBinaryExpr*>(&predicate)) {
+    if (auto* both =
+            dynamic_cast<const expr::LogicalBinaryExpr*>(predicate.get())) {
         return both->op_type_ == expr::LogicalBinaryExpr::OpType::And &&
                both->inputs().size() == 2 &&
-               Bind(*both->inputs().front(), parent, segment) &&
-               Bind(*both->inputs().back(), parent, segment);
+               Bind(both->inputs().front(), aggregate, parent, segment) &&
+               Bind(both->inputs().back(), aggregate, parent, segment);
     }
-    auto* single = dynamic_cast<const expr::UnaryRangeFilterExpr*>(&predicate);
-    auto* range = dynamic_cast<const expr::BinaryRangeFilterExpr*>(&predicate);
-    auto* terms = dynamic_cast<const expr::TermFilterExpr*>(&predicate);
+    auto* single =
+        dynamic_cast<const expr::UnaryRangeFilterExpr*>(predicate.get());
+    auto* range =
+        dynamic_cast<const expr::BinaryRangeFilterExpr*>(predicate.get());
+    auto* terms = dynamic_cast<const expr::TermFilterExpr*>(predicate.get());
     if (!single && !range && !terms) {
         return false;
     }
@@ -96,8 +101,24 @@ StructScan::Bind(const expr::ITypeExpr& predicate,
     if (!col.element_level_ || !col.nested_path_.empty() ||
         !schema->has_field(id) || !Scannable((*schema)[id], parent) ||
         col.element_type_ != (*schema)[id].get_element_type() ||
-        segment->HasIndex(id) || (single && !single->extra_values_.empty())) {
+        (!aggregate && segment->HasIndex(id)) ||
+        (single && !single->extra_values_.empty())) {
         return false;
+    }
+    if (col.element_type_ == DataType::VARCHAR && segment->HasIndex(id)) {
+        // Keep indexed comparisons intact. Only split AND: a false numeric
+        // conjunct must exclude the same element as the string condition.
+        if (!aggregate || (!(single && single->op_type_ == pb::Equal) &&
+                           !(terms && !terms->is_in_field_))) {
+            return false;
+        }
+        index_filter_ = index_filter_
+                            ? std::make_shared<expr::LogicalBinaryExpr>(
+                                  expr::LogicalBinaryExpr::OpType::And,
+                                  index_filter_,
+                                  predicate)
+                            : predicate;
+        return true;
     }
     const auto slot = static_cast<size_t>(
         std::find(fields_.begin(), fields_.end(), id) - fields_.begin());
@@ -176,6 +197,12 @@ StructScan::Bind(const expr::ITypeExpr& predicate,
 uint64_t
 StructScan::Row::Select(int start, int count) const {
     auto bits = element::LowBits(count);
+    if (excluded) {
+        bits &= ~excluded->read(begin + start, count);
+        if (!bits) {
+            return 0;
+        }
+    }
     for (const auto& c : scan.conditions_) {
         const auto& a = *arrays[c.column];
         if (auto* keys = std::get_if<Strings>(&c.test)) {
@@ -221,6 +248,7 @@ StructScan::Visit(
     OpContext* op,
     int64_t first,
     int64_t end,
+    const TargetBitmapView* selection,
     const std::function<bool(int64_t, const Row&)>& consume) const {
     using Pin = PinWrapper<std::pair<std::vector<ArrayView>, ValidityView>>;
     std::array<std::pair<int64_t, int64_t>, kMaxColumns> chunks;
@@ -230,7 +258,12 @@ StructScan::Visit(
     auto offsets = snapshot_->GetStructElementOffsets(fields_.front());
     AssertInfo(0 <= first && first <= end && end <= offsets->GetRowCount(),
                "invalid struct scan range");
+    const auto* element_mask = index_filter_ ? selection : nullptr;
+    AssertInfo(!index_filter_ || element_mask, "missing element selection");
     while (first < end) {
+        if (op && op->cancellation_token.isCancellationRequested()) {
+            throw folly::FutureCancellation();
+        }
         auto n = std::min<int64_t>(8192, end - first);
         for (size_t i = 0; i < fields_.size(); ++i) {
             auto id = fields_[i];
@@ -250,7 +283,8 @@ StructScan::Visit(
         }
         for (int64_t j = 0; j < n; ++j) {
             auto row = first + j;
-            if (!offsets->IsRowValid(row)) {
+            if ((selection && !element_mask && (*selection)[row]) ||
+                !offsets->IsRowValid(row)) {
                 continue;
             }
             const auto [begin, stop] = offsets->ElementIDRangeOfRow(row);
@@ -268,8 +302,12 @@ StructScan::Visit(
                 AssertInfo(values[j].length() == stop - begin,
                            "mismatched struct column lengths");
             }
-            if (valid &&
-                !consume(row, Row{*this, arrays.data(), arrays[0]->length()})) {
+            if (valid && !consume(row,
+                                  Row{*this,
+                                      arrays.data(),
+                                      arrays[0]->length(),
+                                      element_mask,
+                                      begin})) {
                 return;
             }
         }

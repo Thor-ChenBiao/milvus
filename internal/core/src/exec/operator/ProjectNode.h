@@ -27,7 +27,7 @@ class QueryContext;
 class StructScan;
 
 std::shared_ptr<Operator>
-TryFuseStruct(int32_t id,
+TryFuseStruct(std::vector<std::shared_ptr<Operator>>& operators,
               DriverContext* ctx,
               const std::vector<std::shared_ptr<const plan::PlanNode>>& nodes,
               size_t& index);
@@ -85,7 +85,7 @@ class PhyProjectNode : public Operator {
                     DataType type,
                     std::vector<ElementRun>& runs);
 
-    const StructProjection projection_;
+    StructProjection projection_;
     std::optional<FieldId> element_field_;
     ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;

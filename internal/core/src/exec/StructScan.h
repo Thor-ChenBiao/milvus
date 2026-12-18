@@ -41,10 +41,23 @@ class StructScan {
               const expr::TypedExprPtr& predicate,
               std::optional<FieldId> value = std::nullopt);
 
+    // An indexed string condition stays in the standard bitset operator.
+    const expr::TypedExprPtr&
+    IndexFilter() const {
+        return index_filter_;
+    }
+
+    bool
+    HasPredicate() const {
+        return index_filter_ || !conditions_.empty();
+    }
+
     struct Row {
         const StructScan& scan;
         const ArrayView* const* arrays;
         int length;
+        const TargetBitmapView* excluded;
+        int64_t begin;
 
         uint64_t
         Select(int start, int count) const;
@@ -70,6 +83,7 @@ class StructScan {
     Visit(OpContext* op,
           int64_t first,
           int64_t end,
+          const TargetBitmapView* selection,
           const std::function<bool(int64_t, const Row&)>& consume) const;
 
  private:
@@ -82,7 +96,8 @@ class StructScan {
     };
 
     bool
-    Bind(const expr::ITypeExpr& expr,
+    Bind(const expr::TypedExprPtr& expr,
+         bool aggregate,
          const std::string& parent,
          const segcore::SegmentInternalInterface* segment);
 
@@ -90,6 +105,7 @@ class StructScan {
     const segcore::SegmentReadSnapshot* snapshot_{};
     std::vector<FieldId> fields_;
     std::vector<Condition> conditions_;
+    expr::TypedExprPtr index_filter_;
 };
 
 }  // namespace milvus::exec

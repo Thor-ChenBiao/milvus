@@ -79,7 +79,7 @@ DriverFactory::CreateDriver(
     for (size_t i = 0; i < plannodes_.size(); ++i) {
         auto id = operators.size();
         const auto& plannode = plannodes_[i];
-        if (auto fused = TryFuseStruct(id, ctx.get(), plannodes_, i)) {
+        if (auto fused = TryFuseStruct(operators, ctx.get(), plannodes_, i)) {
             tracer::AddEvent("create_operator: FusedStructScan");
             operators.push_back(std::move(fused));
             continue;

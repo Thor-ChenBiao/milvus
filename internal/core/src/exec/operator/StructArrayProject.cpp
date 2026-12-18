@@ -182,13 +182,8 @@ PhyProjectNode::ProjectSelected(const TargetBitmapView& excluded,
         op_context_,
         start.row,
         rows,
+        &excluded,
         [&](int64_t row, const StructScan::Row& values) {
-            if ((row & 4095) == 0) {
-                checkCancellation(query_context_);
-            }
-            if (excluded[row]) {
-                return true;
-            }
             const auto before = output.size();
             int pos = row == start.row ? start.index : 0;
             if (projection_.extrema_only) {
@@ -258,8 +253,24 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
     std::vector<ElementRun> runs;
     ColumnVectorPtr selected;
     int64_t count = 0;
+    if (projection_.scan && !projection_.scan->HasPredicate() &&
+        cursor_.row == 0 && rows > 0 &&
+        element::PreferGather(rows - static_cast<int64_t>(mask.count()),
+                              rows,
+                              offsets->GetRowCount(),
+                              offsets->GetTotalElementCount())) {
+        projection_.scan.reset();
+    }
     if (projection_.scan) {
-        AssertInfo(!filtered, "expected a document selection");
+        if (projection_.scan->IndexFilter() && !filtered) {
+            AssertInfo(query_context_->get_active_element_count() == 0,
+                       "missing index selection");
+            is_finished_ = true;
+            return nullptr;
+        }
+        AssertInfo(
+            filtered == static_cast<bool>(projection_.scan->IndexFilter()),
+            "unexpected selection level");
         const auto type = (*schema)[id].get_element_type();
         selected = type == DataType::FLOAT
                        ? ProjectSelected<float>(mask, type, runs)

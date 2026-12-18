@@ -22,11 +22,12 @@
 #include "exec/StructScan.h"
 #include "exec/Task.h"
 #include "exec/operator/StructExtremaNode.h"
+#include "exec/operator/ElementFilterBitsNode.h"
 
 namespace milvus::exec {
 
 std::shared_ptr<Operator>
-TryFuseStruct(int32_t id,
+TryFuseStruct(std::vector<std::shared_ptr<Operator>>& operators,
               DriverContext* ctx,
               const std::vector<std::shared_ptr<const plan::PlanNode>>& nodes,
               size_t& index) {
@@ -53,12 +54,19 @@ TryFuseStruct(int32_t id,
         return nullptr;
     }
     auto bind = [&](FieldId field_id, const std::string& name) {
-        return StructScan::TryCreate(
-            query->get_read_snapshot().get(),
-            query->get_segment(),
-            name,
-            filter ? filter->element_filter() : nullptr,
-            field_id);
+        auto scan =
+            StructScan::TryCreate(query->get_read_snapshot().get(),
+                                  query->get_segment(),
+                                  name,
+                                  filter ? filter->element_filter() : nullptr,
+                                  field_id);
+        if (scan && scan->IndexFilter()) {
+            auto indexed = std::make_shared<plan::ElementFilterBitsNode>(
+                filter->id(), scan->IndexFilter(), name, filter->sources());
+            operators.push_back(std::make_shared<PhyElementFilterBitsNode>(
+                operators.size(), ctx, indexed));
+        }
+        return scan;
     };
     if (auto rank =
             std::dynamic_pointer_cast<const plan::StructExtremaNode>(target)) {
@@ -66,7 +74,7 @@ TryFuseStruct(int32_t id,
             if (auto scan = bind(rank->value_, filter->struct_name())) {
                 index = pos;
                 return std::make_shared<PhyStructExtremaNode>(
-                    id, ctx, rank, std::move(scan));
+                    operators.size(), ctx, rank, std::move(scan));
             }
         }
         return nullptr;
@@ -125,6 +133,9 @@ TryFuseStruct(int32_t id,
     }
     index = pos;
     return std::make_shared<PhyProjectNode>(
-        id, ctx, project, StructProjection{std::move(scan), extrema});
+        operators.size(),
+        ctx,
+        project,
+        StructProjection{std::move(scan), extrema});
 }
 }  // namespace milvus::exec

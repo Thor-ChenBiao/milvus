@@ -143,15 +143,13 @@ RankElements(QueryContext* ctx,
             scan->Visit(op,
                         first,
                         first + n,
+                        &excluded,
                         [&](int64_t row, const StructScan::Row& values) {
-                            if (!excluded[row]) {
-                                element::Extrema<T> state;
-                                values.Reduce(state);
-                                if (state.found) {
-                                    best.Offer(
-                                        ids[row - first],
-                                        Maximum ? state.high : state.low);
-                                }
+                            element::Extrema<T> state;
+                            values.Reduce(state);
+                            if (state.found) {
+                                best.Offer(ids[row - first],
+                                           Maximum ? state.high : state.low);
                             }
                             return true;
                         });
@@ -235,7 +233,7 @@ PhyStructExtremaNode::GetOutput() {
     }
     finished_ = true;
     auto* ctx = operator_context_->get_exec_context()->get_query_context();
-    const bool documents = node_->range_ || scan_;
+    const bool documents = node_->range_ || (scan_ && !scan_->IndexFilter());
     if (!documents && !ctx->bitset_is_element_level()) {
         // ElementFilterBitsNode emits a document mask for all-empty arrays.
         AssertInfo(ctx->get_active_element_count() == 0,
